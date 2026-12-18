@@ -267,6 +267,9 @@ pub fn decompress(comp: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
     let mut last_dist = 0usize;
 
     while out.len() < raw_len {
+        if rd.zeros_read() > 8 {
+            return Err("lzc: truncated stream".into());
+        }
         let pos = out.len();
         let pos_state = pos & 3;
         let im_ctx = prev_type * 4 + pos_state;

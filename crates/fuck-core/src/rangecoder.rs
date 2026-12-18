@@ -105,6 +105,7 @@ pub struct RangeDecoder<'a> {
     code: u32,
     data: &'a [u8],
     pos: usize,
+    zeros_read: usize,
 }
 
 impl<'a> RangeDecoder<'a> {
@@ -114,6 +115,7 @@ impl<'a> RangeDecoder<'a> {
             code: 0,
             data,
             pos: 0,
+            zeros_read: 0,
         };
         for _ in 0..5 {
             d.code = (d.code << 8) | d.read_byte() as u32;
@@ -128,8 +130,15 @@ impl<'a> RangeDecoder<'a> {
             self.pos += 1;
             b
         } else {
+            self.zeros_read += 1;
             0
         }
+    }
+
+    /// Number of zero bytes synthesized because the compressed stream was exhausted.
+    /// Legit streams need at most a few (final flush lookahead); many more means truncation.
+    pub fn zeros_read(&self) -> usize {
+        self.zeros_read
     }
 
     #[inline(always)]

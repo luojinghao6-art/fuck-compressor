@@ -165,6 +165,7 @@ pub fn create_zip(out_path: &Path, entries: &[Entry], level: u32) -> Result<(), 
 #[derive(Debug, Clone)]
 pub struct ZipItem {
     pub name: String,
+    pub raw_name: Vec<u8>,
     pub is_dir: bool,
     pub method: u16,
     pub crc: u32,
@@ -275,6 +276,7 @@ fn parse_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
         items.push(ZipItem {
             is_dir: name.ends_with('/'),
             name,
+            raw_name: name_bytes.to_vec(),
             method,
             crc,
             comp_size,
@@ -283,6 +285,9 @@ fn parse_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
             flags,
         });
         p = extra_end + comment_len;
+    }
+    if p != cd_off + cd_size {
+        return Err("zip: central directory size mismatch with entry count".into());
     }
     Ok(items)
 }
@@ -317,7 +322,17 @@ impl ZipData {
         }
         let nlen = rd_u16(&self.data, off + 26)? as usize;
         let elen = rd_u16(&self.data, off + 28)? as usize;
-        let start = off + 30 + nlen + elen;
+        let lname_end = off + 30 + nlen;
+        if lname_end > self.data.len() {
+            return Err(format!("zip: truncated local header name for {}", it.name));
+        }
+        if &self.data[off + 30..lname_end] != it.raw_name.as_slice() {
+            return Err(format!(
+                "zip: local header name does not match central directory for {}",
+                it.name
+            ));
+        }
+        let start = lname_end + elen;
         let end = start
             .checked_add(it.comp_size as usize)
             .ok_or_else(|| "zip: entry range overflow".to_string())?;

@@ -22,7 +22,7 @@ fn help() -> String {
   -o, --output <路径>        输出文件（默认 第一个输入名.<格式>，已有同名文件会被覆盖）
   --format <fmt>             fuck（默认）| zip | tar | tgz
   -p, --password <密码>      加密（仅 .fuck；Argon2id + XChaCha20-Poly1305）
-  --strategy <s>             size（默认，FCM 上下文混合，压到最小）| fast（LZC 快速）| lzc（LZC 经典，可配 -l）| store
+  --strategy <s>             size（默认：每段 LZC-9 与 FCM 取较小者，不可压文件走 store 段）| fast（LZC-3）| lzc（可配 -l，默认 9）| store
   -l, --level <1-9>          压缩级别（只对 fast/lzc 与 zip/tgz 的 deflate 有效；size/store 忽略）
   x 选项:
   -C, --dir <目录>           解压目录（自动创建）

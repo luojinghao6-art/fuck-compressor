@@ -690,6 +690,9 @@ impl Predictor {
 pub fn compress(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + data.len() / 3 + 64);
     out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    if data.is_empty() {
+        return out;
+    }
     let mut enc = Encoder::new();
     let mut pred = Predictor::new();
     pred.buf.reserve(data.len());
@@ -718,6 +721,9 @@ pub fn decompress(comp: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
         return Err(format!("fcm: declared size {} exceeds limit", raw_len));
     }
     let raw_len = raw_len as usize;
+    if raw_len == 0 {
+        return Ok(Vec::new());
+    }
     let mut out: Vec<u8> = Vec::with_capacity(raw_len.min(64 << 20));
     let mut dec = Decoder::new(&comp[8..])?;
     let mut pred = Predictor::new();

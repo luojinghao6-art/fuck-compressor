@@ -35,7 +35,7 @@ const MAX_KDF_T: u32 = 16;
 const MAX_KDF_P: u32 = 8;
 const MIN_CHUNK: u64 = 4096;
 const MAX_CHUNK: u64 = 1 << 28;
-const MAX_RAW_ABS: u64 = 16 << 30; // 16 GiB absolute decompressed cap in v1
+const MAX_RAW_ABS: u64 = 4 << 30; // 4 GiB absolute decompressed cap (whole archive / single file in memory)
 
 pub fn codec_name(c: u8) -> &'static str {
     match c {
@@ -220,10 +220,14 @@ impl HeaderRaw {
                 "fuck: v0.1.0 旧格式存档不兼容 (198 字节头)，请用旧版程序解压或重新压缩".to_string(),
             );
         }
-        if data.len() < HEADER_LEN {
-            return Err("fuck: file too small for header".into());
-        }
         if data[4] != VERSION {
+            // v0.2.x / v0.3.x share the 286-byte header layout: verify their header checksum first
+            // so corrupted current-format files are not misreported as old-format archives.
+            if data.len() >= HEADER_LEN
+                && !ct_eq(&sha256(&data[..BODY_LEN]), &data[BODY_LEN..HEADER_LEN])
+            {
+                return Err("fuck: header checksum mismatch (corrupted file)".into());
+            }
             if data[4] == 1 {
                 return Err(
                     "fuck: v0.2.x 旧格式存档不兼容 (version 1, 索引无 filter 字段)，请用旧版程序解压或重新压缩"
@@ -237,6 +241,9 @@ impl HeaderRaw {
                 );
             }
             return Err(format!("fuck: unsupported version {}", data[4]));
+        }
+        if data.len() < HEADER_LEN {
+            return Err("fuck: file too small for header".into());
         }
         let body = &data[..BODY_LEN];
         let digest = sha256(body);
@@ -403,36 +410,45 @@ fn chunk_count(comp_len: u64, chunk_size: u64) -> u64 {
     }
 }
 
-/// Per-codec decompression budget (balances compression bombs vs. legitimately extreme ratios).
-pub fn check_codec_budget(codec: u8, comp_len: u64, raw_len: u64) -> Result<(), String> {
-    let (budget, cap, name) = match codec {
-        CODEC_FCM => (
-            comp_len.saturating_mul(512).saturating_add(4 << 20),
-            1u64 << 30,
-            "fcm",
-        ),
-        CODEC_LZC => (
-            comp_len.saturating_mul(4096).saturating_add(64 << 20),
-            2u64 << 30,
-            "lzc",
-        ),
-        _ => (
-            comp_len.saturating_mul(512).saturating_add(32 << 20),
-            4u64 << 30,
-            "deflate/store",
-        ),
-    };
-    if raw_len > budget || raw_len > cap {
+/// Global decompression budget for the segmented payload (bases counted ONCE, not per segment).
+fn check_segments_budget(table: &[(u8, u64, u64)], total_raw: u64) -> Result<(), String> {
+    let mut comp_lzc: u64 = 0;
+    let mut comp_fcm: u64 = 0;
+    let mut comp_store: u64 = 0;
+    let mut raw_fcm: u64 = 0;
+    for &(codec, raw, comp) in table {
+        match codec {
+            CODEC_STORE => {
+                if raw != comp {
+                    return Err("fuck: store segment length mismatch".into());
+                }
+                comp_store = comp_store.saturating_add(comp);
+            }
+            CODEC_LZC => comp_lzc = comp_lzc.saturating_add(comp),
+            CODEC_FCM => {
+                comp_fcm = comp_fcm.saturating_add(comp);
+                raw_fcm = raw_fcm.saturating_add(raw);
+            }
+            _ => return Err(format!("fuck: unsupported segment codec {}", codec)),
+        }
+    }
+    let budget = comp_store
+        .saturating_add(comp_lzc.saturating_mul(4096))
+        .saturating_add(comp_fcm.saturating_mul(128))
+        .saturating_add((64 << 20) + (4 << 20));
+    if total_raw > budget || total_raw > MAX_RAW_ABS || raw_fcm > (1 << 30) {
         return Err(format!(
-            "{} decompression budget exceeded: {} bytes requested from {} compressed bytes",
-            name, raw_len, comp_len
+            "decompression budget exceeded: {} bytes requested from {} compressed bytes (lzc={}, fcm={})",
+            total_raw,
+            comp_store.saturating_add(comp_lzc).saturating_add(comp_fcm),
+            comp_lzc,
+            comp_fcm
         ));
     }
     Ok(())
 }
 
 fn decompress_codec(codec: u8, comp: &[u8], raw_len: u64) -> Result<Vec<u8>, String> {
-    check_codec_budget(codec, comp.len() as u64, raw_len)?;
     match codec {
         CODEC_STORE => {
             if comp.len() as u64 != raw_len {
@@ -490,7 +506,7 @@ struct Segment {
 
 /// Partition the solid stream into segments aligned to file boundaries.
 /// Consecutive incompressible files form raw (stored) segments; the rest are compressible.
-fn build_segments(entries: &[Entry], solid: &[u8]) -> Vec<Segment> {
+fn build_segments(entries: &[Entry], solid: &[u8], strategy: Strategy) -> Vec<Segment> {
     let solid_len = solid.len();
     let mut files: Vec<(u64, u64)> = entries
         .iter()
@@ -515,19 +531,26 @@ fn build_segments(entries: &[Entry], solid: &[u8]) -> Vec<Segment> {
         };
     }
     if !ok || expected != solid_len as u64 {
-        // fallback: one compressible segment (should not happen for archives built by build_solid_stream)
-        return if solid_len == 0 {
-            Vec::new()
-        } else {
-            vec![Segment { start: 0, end: solid_len, raw: false }]
-        };
+        // fallback: split the whole stream into fixed 16 MiB compressible segments
+        let mut out = Vec::new();
+        let mut p = 0usize;
+        while p < solid_len {
+            let q = (p + (16 << 20)).min(solid_len);
+            out.push(Segment { start: p, end: q, raw: false });
+            p = q;
+        }
+        return out;
     }
     // group consecutive files by class, then split oversized groups
     let mut groups: Vec<Segment> = Vec::new();
     for &(off, size) in &files {
         let start = off as usize;
         let end = start + size as usize;
-        let raw = file_incompressible(&solid[start..end]);
+        let raw = if strategy == Strategy::Store {
+            true // pure store: no probing, group into raw segments
+        } else {
+            file_incompressible(&solid[start..end])
+        };
         if let Some(last) = groups.last_mut() {
             let limit = if raw { 64 << 20 } else { 16 << 20 };
             if last.raw == raw && end - last.start <= limit {
@@ -614,7 +637,7 @@ fn compress_segmented(
     strategy: Strategy,
     level_override: Option<u32>,
 ) -> Vec<u8> {
-    let segs = build_segments(entries, solid);
+    let segs = build_segments(entries, solid, strategy);
     let mut table: Vec<u8> = Vec::with_capacity(4 + segs.len() * 17);
     let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(segs.len());
     table.extend_from_slice(&(segs.len() as u32).to_le_bytes());
@@ -662,8 +685,8 @@ fn decompress_segmented(comp: &[u8], expected_raw: u64) -> Result<Vec<u8>, Strin
         let raw_len = u64::from_le_bytes(comp[tp + 1..tp + 9].try_into().unwrap());
         let comp_len = u64::from_le_bytes(comp[tp + 9..tp + 17].try_into().unwrap());
         tp += 17;
-        if codec > CODEC_FCM {
-            return Err(format!("fuck: unknown segment codec {}", codec));
+        if codec != CODEC_STORE && codec != CODEC_LZC && codec != CODEC_FCM {
+            return Err(format!("fuck: unsupported segment codec {}", codec));
         }
         sum_raw = sum_raw
             .checked_add(raw_len)
@@ -683,9 +706,7 @@ fn decompress_segmented(comp: &[u8], expected_raw: u64) -> Result<Vec<u8>, Strin
     {
         return Err("fuck: segment compressed lengths do not match payload".into());
     }
-    if expected_raw > MAX_RAW_ABS {
-        return Err("fuck: declared raw size too large".into());
-    }
+    check_segments_budget(&table, expected_raw)?;
     let mut out: Vec<u8> = Vec::with_capacity((expected_raw as usize).min(256 << 20));
     let mut p = table_len;
     for (codec, raw_len, comp_len) in table {
@@ -732,6 +753,11 @@ pub fn write_fuck(
     opts: &FuckOptions,
     solid_stream: &[u8],
 ) -> Result<WriteResult, String> {
+    if let Some(pwd) = &opts.password {
+        if pwd.is_empty() {
+            return Err("empty password is not allowed".into());
+        }
+    }
     let payload_codec = CODEC_MIXED;
     let payload_comp = compress_segmented(entries, solid_stream, opts.strategy, opts.level);
     let index_raw = encode_index(entries);
@@ -997,17 +1023,30 @@ impl Parsed {
     }
 }
 
-/// Read archive info without decrypting.
+/// Read archive info without decrypting (reads only the 286-byte header).
 pub fn fuck_info(path: &Path) -> Result<FuckInfo, String> {
-    let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    let hdr = HeaderRaw::parse(&data)?;
+    use std::io::Read;
+    let mut f = fs::File::open(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let file_len = f
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {}", path.display(), e))?
+        .len();
+    let mut head = [0u8; HEADER_LEN];
+    let mut got = 0usize;
+    while got < HEADER_LEN {
+        match f.read(&mut head[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) => return Err(format!("cannot read {}: {}", path.display(), e)),
+        }
+    }
+    let hdr = HeaderRaw::parse(&head[..got])?;
     hdr.validate()?;
-    let total = data.len() as u64;
     let expected = (HEADER_LEN as u64)
         .checked_add(hdr.index_stored_len)
         .and_then(|x| x.checked_add(hdr.payload_stored_len))
         .ok_or_else(|| "fuck: header length overflow".to_string())?;
-    if expected != total {
+    if expected != file_len {
         return Err("fuck: file length does not match header".into());
     }
     Ok(FuckInfo {
@@ -1030,10 +1069,70 @@ pub fn fuck_info(path: &Path) -> Result<FuckInfo, String> {
     })
 }
 
-/// List entries (requires password if encrypted).
+/// List entries (requires password if encrypted). Reads only header + index blob, not the payload.
 pub fn list_fuck(path: &Path, password: Option<&str>) -> Result<Vec<Entry>, String> {
-    let p = parse_and_unlock(path, password)?;
-    let raw = p.decode_index_blob()?;
+    use std::io::Read;
+    let mut f = fs::File::open(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let file_len = f
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {}", path.display(), e))?
+        .len();
+    let mut head = [0u8; HEADER_LEN];
+    let mut got = 0usize;
+    while got < HEADER_LEN {
+        match f.read(&mut head[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) => return Err(format!("cannot read {}: {}", path.display(), e)),
+        }
+    }
+    let hdr = HeaderRaw::parse(&head[..got])?;
+    hdr.validate()?;
+    let expected = (HEADER_LEN as u64)
+        .checked_add(hdr.index_stored_len)
+        .and_then(|x| x.checked_add(hdr.payload_stored_len))
+        .ok_or_else(|| "fuck: header length overflow".to_string())?;
+    if expected != file_len {
+        return Err("fuck: file length does not match header (truncated or corrupted)".into());
+    }
+    let idx_len = usize::try_from(hdr.index_stored_len)
+        .map_err(|_| "fuck: index too large".to_string())?;
+    let mut data = Vec::with_capacity(HEADER_LEN + idx_len);
+    data.extend_from_slice(&head[..HEADER_LEN]);
+    if idx_len > 0 {
+        let start = data.len();
+        data.resize(start + idx_len, 0);
+        f.read_exact(&mut data[start..])
+            .map_err(|e| format!("cannot read index: {}", e))?;
+    }
+    let encrypted = hdr.flags & FLAG_ENCRYPTED != 0;
+    let mut key = None;
+    if encrypted {
+        let pwd = password
+            .ok_or_else(|| "this archive is encrypted; password required (-p)".to_string())?;
+        let mut kek = derive_kek(pwd.as_bytes(), &hdr.salt, hdr.kdf_m, hdr.kdf_t, hdr.kdf_p)?;
+        let res = open(&kek, &hdr.wrap_nonce, b"FUCK-DEK-v1", &hdr.wrapped);
+        kek.zeroize();
+        let dek_vec = res.map_err(|_| "wrong password or corrupted archive".to_string())?;
+        if dek_vec.len() != 32 {
+            return Err("fuck: bad wrapped key".into());
+        }
+        let mut dek = [0u8; 32];
+        dek.copy_from_slice(&dek_vec);
+        key = Some(dek);
+    } else if password.is_some() {
+        return Err("archive is not encrypted (remove -p)".into());
+    }
+    let body_hash = sha256(&head[..BODY_LEN]);
+    let parsed = Parsed {
+        hdr,
+        body_hash,
+        data,
+        index_start: HEADER_LEN,
+        payload_start: HEADER_LEN + idx_len,
+        key,
+    };
+    let raw = parsed.decode_index_blob()?;
     decode_index(&raw)
 }
 
