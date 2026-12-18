@@ -214,6 +214,7 @@ pub struct ListItem {
     pub path: String,
     pub is_dir: bool,
     pub size: u64,
+    pub mtime: u64,
     pub comp_size: Option<u64>,
     pub method: String,
 }
@@ -231,6 +232,7 @@ pub fn list(archive_path: &Path, password: Option<&str>) -> Result<(Format, Vec<
                 path: e.path,
                 is_dir: e.is_dir,
                 size: e.size,
+                mtime: e.mtime,
                 comp_size: None,
                 method: String::new(),
             })
@@ -241,6 +243,7 @@ pub fn list(archive_path: &Path, password: Option<&str>) -> Result<(Format, Vec<
                 path: z.name,
                 is_dir: z.is_dir,
                 size: z.size,
+                mtime: z.mtime,
                 comp_size: Some(z.comp_size),
                 method: match z.method {
                     0 => "store".into(),
@@ -255,6 +258,7 @@ pub fn list(archive_path: &Path, password: Option<&str>) -> Result<(Format, Vec<
                 path: t.name,
                 is_dir: t.is_dir,
                 size: t.size,
+                mtime: t.mtime,
                 comp_size: None,
                 method: String::new(),
             })
@@ -268,6 +272,7 @@ pub fn list(archive_path: &Path, password: Option<&str>) -> Result<(Format, Vec<
                     path: t.name,
                     is_dir: t.is_dir,
                     size: t.size,
+                    mtime: t.mtime,
                     comp_size: None,
                     method: String::new(),
                 })

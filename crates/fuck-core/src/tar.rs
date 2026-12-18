@@ -93,6 +93,7 @@ pub struct TarItem {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
+    pub mtime: u64,
     pub data: Vec<u8>,
 }
 
@@ -167,6 +168,7 @@ fn parse_tar(data: &[u8]) -> Result<Vec<TarItem>, String> {
         }
         let typeflag = h[156];
         let hdr_size = parse_octal(&h[124..136])?;
+        let mtime = parse_octal(&h[136..148]).unwrap_or(0);
         p += 512;
         let data_len = hdr_size as usize;
         if p.checked_add(data_len).map(|e| e > data.len()).unwrap_or(true) {
@@ -214,6 +216,7 @@ fn parse_tar(data: &[u8]) -> Result<Vec<TarItem>, String> {
                 name,
                 is_dir,
                 size,
+                mtime,
                 data: if is_dir { Vec::new() } else { payload.to_vec() },
             });
         }

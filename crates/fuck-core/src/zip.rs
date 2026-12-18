@@ -173,6 +173,31 @@ pub struct ZipItem {
     pub size: u64,
     pub local_offset: u64,
     pub flags: u16,
+    pub mtime: u64,
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn dos_to_unix(date: u16, time: u16) -> u64 {
+    let d = (date & 0x1F) as i64;
+    let m = ((date >> 5) & 0x0F) as i64;
+    let y = ((date >> 9) & 0x7F) as i64 + 1980;
+    let sec = (time & 0x1F) as i64 * 2;
+    let min = ((time >> 5) & 0x3F) as i64;
+    let hr = ((time >> 11) & 0x1F) as i64;
+    if m == 0 || d == 0 {
+        return 0;
+    }
+    let days = days_from_civil(y, m, d);
+    (days * 86400 + hr * 3600 + min * 60 + sec).max(0) as u64
 }
 
 fn rd_u16(d: &[u8], p: usize) -> Result<u16, String> {
@@ -252,6 +277,9 @@ fn parse_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
         }
         let flags = rd_u16(data, p + 8)?;
         let method = rd_u16(data, p + 10)?;
+        let dos_time = rd_u16(data, p + 12)?;
+        let dos_date = rd_u16(data, p + 14)?;
+        let mtime = dos_to_unix(dos_date, dos_time);
         let crc = rd_u32(data, p + 16)?;
         let comp_size = rd_u32(data, p + 20)? as u64;
         let size = rd_u32(data, p + 24)? as u64;
@@ -283,6 +311,7 @@ fn parse_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
             size,
             local_offset,
             flags,
+            mtime,
         });
         p = extra_end + comment_len;
     }

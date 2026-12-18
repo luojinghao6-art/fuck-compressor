@@ -46,3 +46,9 @@ Add-Content ctl\cmd.txt 'screenshot|shot1.png'
 - 异步任务（打开/压缩/解压/测试/预览加载）需要等下一条命令或 sleep 后再 `state`/`screenshot`；`STATE` 里的 `running=1`、`preview=loading` 表示还在跑。
 - 每次启动会 `READY`；进程退出后日志文件保留。
 - 日志/截图目录由测试者自管；不要用桌面级 mouse_event / SetForegroundWindow 方式驱动 GUI（会抢用户窗口焦点）。
+
+## 约束与健壮性（H 轮后）
+- `cmd.txt` 必须无 BOM 的 UTF-8、以 `\n` 结尾追加；驱动现按字节偏移增量读取：文件被截断/重写会自动归零重读，只有以换行结尾的完整行才会执行，半行不会提前执行。
+- 参数以 `|` 分隔，参数本身不能含 `|`；`type|` 仅作用于密码框；空文本可用 `type|`（空）提交会提示"请输入密码"。
+- 任务进行中（running=1）再发 `go`/`extract`/`extract-here`/`test` 会得到 `ERR busy`；目标文件已存在时首次 `go` 返回 `ERR 目标文件已存在…`（confirm_overwrite 置位），再次 `go` 才会覆盖。
+- 新增行为：`fmt|n` 切换格式会联动输出后缀并把非 .fuck 的 use_pw 置 off；`open|加密包` 后 `type|密码` + `submit` 可直接打开；错密码会在密码框内联报错并可再次 `type`/`submit` 重试（旧归档保留）。
