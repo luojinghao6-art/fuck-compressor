@@ -25,3 +25,6 @@
 ```
 RUSTUP_HOME=D:/rustup CARGO_HOME=D:/cargo cargo +stable-x86_64-pc-windows-gnu build --release -p fuck-gui
 ```
+
+## 自动化驱动（测试用）
+设置环境变量 `FUCK_GUI_CTL=<控制目录>` 后启动，GUI 不激活窗口、不抢焦点；通过 `<ctl>/cmd.txt` 追加命令（open/select/add/go/extract/test/resize/screenshot/state/quit 等），结果写 `<ctl>/log.txt`，截图由 GUI 自身帧缓冲保存 PNG。完整协议见 `docs/gui-autotest.md`。

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -171,6 +172,11 @@ struct FuckApp {
     preview_row: Option<usize>,
     preview_gen: u64,
     preview_state: PreviewState,
+    // automation/test driver (enabled when env FUCK_GUI_CTL is set)
+    auto_dir: Option<PathBuf>,
+    auto_done: usize,
+    shot_req: Option<String>,
+    pending_shot: Option<PathBuf>,
 }
 
 impl FuckApp {
@@ -191,7 +197,15 @@ impl FuckApp {
             preview_row: None,
             preview_gen: 0,
             preview_state: PreviewState::Empty,
+            auto_dir: std::env::var_os("FUCK_GUI_CTL").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
+            auto_done: 0,
+            shot_req: None,
+            pending_shot: None,
         };
+        if let Some(d) = &app.auto_dir {
+            let _ = std::fs::create_dir_all(d);
+            auto_log(d, "READY");
+        }
         if let Some(arg) = std::env::args_os().nth(1) {
             let p = PathBuf::from(arg);
             if p.is_file() && looks_like_archive(&p) {
@@ -474,6 +488,30 @@ impl FuckApp {
 
 impl eframe::App for FuckApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // automation: capture screenshot replies
+        let shot_img = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(img) = shot_img {
+            if let Some(path) = self.pending_shot.take() {
+                match save_png(&path, &img) {
+                    Ok(()) => {
+                        if let Some(d) = &self.auto_dir {
+                            auto_log(d, &format!("SHOT {}", path.display()));
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(d) = &self.auto_dir {
+                            auto_log(d, &format!("SHOT_ERR {}", e));
+                        }
+                    }
+                }
+            }
+        }
+        self.poll_auto(ctx);
         self.poll_tasks(ctx);
 
         // drag & drop
@@ -839,6 +877,18 @@ impl eframe::App for FuckApp {
 
         self.draw_modals(ctx);
 
+        // automation: honour pending screenshot request
+        if let Some(ctl) = &self.auto_dir {
+            if self.pending_shot.is_none() {
+                if let Some(name) = self.shot_req.take() {
+                    let p = if Path::new(&name).is_absolute() { PathBuf::from(&name) } else { ctl.join(&name) };
+                    self.pending_shot = Some(p);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(0u8)));
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+
         if self.running {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
@@ -846,6 +896,253 @@ impl eframe::App for FuckApp {
 }
 
 impl FuckApp {
+    fn state_line(&self) -> String {
+        let archive = self.archive.as_ref().map(|a| a.file_name()).unwrap_or_else(|| "-".into());
+        let rows = self.archive.as_ref().map(|a| a.rows.len()).unwrap_or(0);
+        let modal = match &self.modal {
+            Modal::None => "none".to_string(),
+            Modal::PickInput => "pick".to_string(),
+            Modal::Compress(_) => "compress".to_string(),
+            Modal::Password(_) => "password".to_string(),
+            Modal::Message { title, .. } => format!("message({})", title.replace(' ', "_")),
+            Modal::Info(_) => "info".to_string(),
+        };
+        let preview = match &self.preview_state {
+            PreviewState::Empty => "empty".to_string(),
+            PreviewState::Loading => "loading".to_string(),
+            PreviewState::Text { text, enc, truncated } => format!(
+                "text({},{},{}{})",
+                enc,
+                text.chars().count(),
+                text.len(),
+                if *truncated { ",truncated" } else { "" }
+            ),
+            PreviewState::Hex { shown, total, .. } => format!("hex({}/{})", shown, total),
+            PreviewState::Image { w, h, .. } => format!("image({}x{})", w, h),
+            PreviewState::Dir { children } => format!("dir({})", children),
+            PreviewState::TooBig(n) => format!("toobig({})", n),
+            PreviewState::Error(e) => format!("error({})", e.replace('\n', " ")),
+        };
+        format!(
+            "STATE archive={} rows={} selected={:?} modal={} preview={} running={} status={}",
+            archive,
+            rows,
+            self.selected,
+            modal,
+            preview,
+            self.running,
+            self.status.replace('\n', " ")
+        )
+    }
+
+    /// Automation driver: reads appended lines from <FUCK_GUI_CTL>/cmd.txt and logs to log.txt.
+    fn poll_auto(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.auto_dir.clone() else { return };
+        let cmd_path = dir.join("cmd.txt");
+        let Ok(text) = std::fs::read_to_string(&cmd_path) else { return };
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() <= self.auto_done {
+            return;
+        }
+        let new_lines: Vec<String> = lines[self.auto_done..].iter().map(|s| s.to_string()).collect();
+        self.auto_done = lines.len();
+        for line in new_lines {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            auto_log(&dir, &format!("CMD {}", line));
+            self.auto_exec(ctx, &dir, line);
+            auto_log(&dir, &self.state_line());
+        }
+    }
+
+    fn auto_exec(&mut self, ctx: &egui::Context, dir: &Path, line: &str) {
+        let parts: Vec<&str> = line.split('|').map(|x| x.trim()).collect();
+        match parts[0] {
+            "open" if parts.len() >= 2 => {
+                self.archive_pw = None;
+                self.begin_open(ctx, PathBuf::from(parts[1]), None);
+            }
+            "select" if parts.len() >= 2 => {
+                if let Ok(i) = parts[1].parse::<usize>() {
+                    let ok = self.archive.as_ref().map(|a| i < a.rows.len()).unwrap_or(false);
+                    if ok {
+                        self.selected = Some(i);
+                        self.on_selection_changed(ctx);
+                    } else {
+                        auto_log(dir, "ERR select out of range");
+                    }
+                }
+            }
+            "add" => {
+                let inputs: Vec<PathBuf> = parts[1..].iter().filter(|x| !x.is_empty()).map(PathBuf::from).collect();
+                if inputs.is_empty() {
+                    auto_log(dir, "ERR add needs paths");
+                } else {
+                    self.open_compress_dialog(inputs);
+                }
+            }
+            "fmt" if parts.len() >= 2 => {
+                if let Modal::Compress(d) = &mut self.modal {
+                    if let Ok(v) = parts[1].parse::<usize>() {
+                        if v <= 2 {
+                            d.fmt_idx = v;
+                        }
+                    }
+                }
+            }
+            "strat" if parts.len() >= 2 => {
+                if let Modal::Compress(d) = &mut self.modal {
+                    if let Ok(v) = parts[1].parse::<usize>() {
+                        if v <= 2 {
+                            d.strat_idx = v;
+                        }
+                    }
+                }
+            }
+            "out" if parts.len() >= 2 => {
+                if let Modal::Compress(d) = &mut self.modal {
+                    d.out_path = parts[1].to_string();
+                }
+            }
+            "pw" => {
+                if let Modal::Compress(d) = &mut self.modal {
+                    match parts.get(1).copied() {
+                        Some("on") => d.use_pw = true,
+                        Some("off") => d.use_pw = false,
+                        Some("set") => {
+                            d.use_pw = true;
+                            d.pw = parts.get(2).copied().unwrap_or("").to_string();
+                            d.pw2 = parts.get(3).copied().unwrap_or("").to_string();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "type" => {
+                if let Modal::Password(d) = &mut self.modal {
+                    d.input = parts.get(1).copied().unwrap_or("").to_string();
+                }
+            }
+            "submit" => {
+                if let Modal::Password(d) = std::mem::replace(&mut self.modal, Modal::None) {
+                    let pw = d.input.clone();
+                    match &d.action {
+                        Pending::List(path) => {
+                            self.archive_pw = Some(pw.clone());
+                            self.begin_open(ctx, path.clone(), Some(pw));
+                        }
+                        Pending::Extract { archive, dest } => {
+                            self.archive_pw = Some(pw.clone());
+                            self.spawn_extract(ctx, archive.clone(), dest.clone(), Some(pw));
+                        }
+                        Pending::Test(path) => {
+                            self.archive_pw = Some(pw.clone());
+                            self.spawn_test(ctx, path.clone(), Some(pw));
+                        }
+                    }
+                }
+            }
+            "go" => {
+                if let Modal::Compress(d) = std::mem::replace(&mut self.modal, Modal::None) {
+                    if d.out_path.trim().is_empty() {
+                        let mut d = d;
+                        d.err = Some("请填写输出路径".into());
+                        self.modal = Modal::Compress(d);
+                        auto_log(dir, "ERR empty out path");
+                    } else if d.use_pw && d.fmt_idx == 0 && d.pw.is_empty() {
+                        let mut d = d;
+                        d.err = Some("密码不能为空".into());
+                        self.modal = Modal::Compress(d);
+                        auto_log(dir, "ERR empty password");
+                    } else if d.use_pw && d.fmt_idx == 0 && d.pw != d.pw2 {
+                        let mut d = d;
+                        d.err = Some("两次输入的密码不一致".into());
+                        self.modal = Modal::Compress(d);
+                        auto_log(dir, "ERR password mismatch");
+                    } else {
+                        self.start_compress(ctx, d);
+                    }
+                }
+            }
+            "cancel" => {
+                self.modal = Modal::None;
+            }
+            "extract" if parts.len() >= 2 => {
+                if let Some(a) = self.archive.clone() {
+                    let dest = PathBuf::from(parts[1]);
+                    if a.encrypted && self.archive_pw.is_none() {
+                        self.modal = Modal::Password(PasswordDialog {
+                            prompt: format!("「{}」已加密，请输入密码：", a.file_name()),
+                            input: String::new(),
+                            err: None,
+                            action: Pending::Extract { archive: a.path.clone(), dest },
+                        });
+                    } else {
+                        self.spawn_extract(ctx, a.path.clone(), dest, self.archive_pw.clone());
+                    }
+                }
+            }
+            "extract-here" => {
+                if let Some(a) = self.archive.clone() {
+                    let base = a.path.parent().unwrap_or(Path::new(".")).to_path_buf();
+                    let stem = a.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "out".into());
+                    let dest = base.join(stem);
+                    if a.encrypted && self.archive_pw.is_none() {
+                        self.modal = Modal::Password(PasswordDialog {
+                            prompt: format!("「{}」已加密，请输入密码：", a.file_name()),
+                            input: String::new(),
+                            err: None,
+                            action: Pending::Extract { archive: a.path.clone(), dest },
+                        });
+                    } else {
+                        self.spawn_extract(ctx, a.path.clone(), dest, self.archive_pw.clone());
+                    }
+                }
+            }
+            "test" => {
+                if let Some(a) = self.archive.clone() {
+                    let pw = self.archive_pw.clone();
+                    self.begin_test(ctx, a.path.clone(), pw);
+                }
+            }
+            "refresh" => {
+                if let Some(a) = self.archive.clone() {
+                    let pw = self.archive_pw.clone();
+                    self.begin_open(ctx, a.path.clone(), pw);
+                }
+            }
+            "report" => {
+                if let Some(a) = self.archive.clone() {
+                    self.modal = Modal::Info(build_report(&a));
+                }
+            }
+            "clear" => {
+                self.archive = None;
+                self.archive_pw = None;
+                self.selected = None;
+                self.reset_preview();
+                self.status = "就绪 · 拖入文件或文件夹开始压缩，或用「文件 → 打开压缩包」".to_string();
+            }
+            "resize" if parts.len() >= 3 => {
+                if let (Ok(w), Ok(h)) = (parts[1].parse::<f32>(), parts[2].parse::<f32>()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w, h)));
+                }
+            }
+            "screenshot" if parts.len() >= 2 => {
+                self.shot_req = Some(parts[1].to_string());
+            }
+            "state" => {}
+            "quit" => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            other => {
+                auto_log(dir, &format!("ERR unknown command: {}", other));
+            }
+        }
+    }
+
     fn on_selection_changed(&mut self, ctx: &egui::Context) {
         let Some(a) = &self.archive else {
             self.reset_preview();
@@ -1187,6 +1484,22 @@ impl FuckApp {
 }
 
 // ---------------- helpers ----------------
+
+fn auto_log(dir: &Path, line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("log.txt")) {
+        let _ = writeln!(f, "{}", line);
+    }
+}
+
+fn save_png(path: &Path, img: &egui::ColorImage) -> Result<(), String> {
+    let (w, h) = (img.size[0], img.size[1]);
+    let mut buf = Vec::with_capacity(w * h * 4);
+    for p in &img.pixels {
+        buf.extend_from_slice(&[p.r(), p.g(), p.b(), p.a()]);
+    }
+    image::save_buffer(path, &buf, w as u32, h as u32, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("save png failed: {}", e))
+}
 
 fn install_fonts(ctx: &egui::Context) {
     let candidates = [
@@ -1934,11 +2247,13 @@ fn type_name(name: &str) -> String {
 }
 
 fn main() -> eframe::Result {
+    let auto = std::env::var_os("FUCK_GUI_CTL").map(|v| !v.is_empty()).unwrap_or(false);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1040.0, 700.0])
             .with_min_inner_size([880.0, 560.0])
-            .with_title("Fuck压缩"),
+            .with_title("Fuck压缩")
+            .with_active(!auto),
         ..Default::default()
     };
     eframe::run_native(
