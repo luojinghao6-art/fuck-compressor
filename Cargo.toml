@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fuck-core", "crates/fuck-cli"]
+members = ["crates/fuck-core", "crates/fuck-cli", "crates/fuck-gui"]
 
 [profile.release]
 opt-level = 3

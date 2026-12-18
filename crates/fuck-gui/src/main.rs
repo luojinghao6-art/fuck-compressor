@@ -1,0 +1,1448 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
+    Vec2,
+};
+use fuck_core::{Format, Strategy};
+
+// ---------------- palette (template B: 经典工具栏) ----------------
+const C_BLUE: Color32 = Color32::from_rgb(0x1f, 0x5f, 0xbf);
+const C_BLUE_DARK: Color32 = Color32::from_rgb(0x1a, 0x4f, 0xa0);
+const C_PANEL: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
+const C_SOFT: Color32 = Color32::from_rgb(0xf6, 0xf8, 0xfa);
+const C_FG: Color32 = Color32::from_rgb(0x18, 0x22, 0x2c);
+const C_MUTED: Color32 = Color32::from_rgb(0x5b, 0x6b, 0x78);
+const C_DIM: Color32 = Color32::from_rgb(0x7c, 0x8b, 0x98);
+const C_LINE: Color32 = Color32::from_rgb(0xdd, 0xe3, 0xe9);
+const C_ROWLINE: Color32 = Color32::from_rgb(0xee, 0xf1, 0xf4);
+const C_SEL: Color32 = Color32::from_rgb(0xe8, 0xf1, 0xfd);
+const C_HOVER: Color32 = Color32::from_rgb(0xf3, 0xf8, 0xfe);
+const C_GOOD: Color32 = Color32::from_rgb(0x17, 0x72, 0x4a);
+const C_PILL_BG: Color32 = Color32::from_rgb(0xea, 0xf1, 0xfb);
+const C_PILL_LINE: Color32 = Color32::from_rgb(0xc9, 0xdc, 0xf6);
+const C_PILL_FG: Color32 = Color32::from_rgb(0x1d, 0x4f, 0x9e);
+
+const ICON_FOLDER: Color32 = Color32::from_rgb(0xe2, 0xa2, 0x3b);
+const ICON_TEXT: Color32 = Color32::from_rgb(0x7f, 0x93, 0xa6);
+const ICON_EXE: Color32 = Color32::from_rgb(0x1f, 0x5f, 0xbf);
+const ICON_ZIP: Color32 = Color32::from_rgb(0x6b, 0x57, 0xc9);
+
+fn font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
+
+// ---------------- data model ----------------
+
+#[derive(Clone)]
+struct Row {
+    name: String,
+    size: u64,
+    comp: Option<u64>,
+    is_dir: bool,
+}
+
+#[derive(Clone)]
+struct ArchiveView {
+    path: PathBuf,
+    format: Format,
+    size: u64,
+    total_raw: u64,
+    files: usize,
+    dirs: usize,
+    rows: Vec<Row>,
+    encrypted: bool,
+    version: Option<u8>,
+    codec: String,
+}
+
+impl ArchiveView {
+    fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.path.to_string_lossy().to_string())
+    }
+    fn saved_pct(&self) -> f64 {
+        if self.total_raw == 0 {
+            0.0
+        } else {
+            (1.0 - self.size as f64 / self.total_raw as f64) * 100.0
+        }
+    }
+}
+
+enum TaskOut {
+    Listed(Result<ArchiveView, String>),
+    Compressed(Result<(ArchiveView, String), String>),
+    Extracted(Result<String, String>),
+    Tested(Result<String, String>),
+}
+
+struct CompressDialog {
+    inputs: Vec<PathBuf>,
+    fmt_idx: usize,
+    strat_idx: usize,
+    out_path: String,
+    use_pw: bool,
+    pw: String,
+    pw2: String,
+    err: Option<String>,
+}
+
+struct PasswordDialog {
+    prompt: String,
+    input: String,
+    err: Option<String>,
+    action: Pending,
+}
+
+enum Pending {
+    List(PathBuf),
+    Extract { archive: PathBuf, dest: PathBuf },
+    Test(PathBuf),
+}
+
+enum Modal {
+    None,
+    Compress(CompressDialog),
+    Password(PasswordDialog),
+    Message { title: String, text: String },
+    Info(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MenuAct {
+    OpenArchive,
+    AddCompress,
+    Extract,
+    Test,
+    Refresh,
+    Report,
+    Clear,
+    About,
+    Quit,
+}
+
+struct FuckApp {
+    archive: Option<ArchiveView>,
+    archive_pw: Option<String>,
+    selected: Option<usize>,
+    status: String,
+    running: bool,
+    tx: Sender<TaskOut>,
+    rx: Receiver<TaskOut>,
+    started: Instant,
+    modal: Modal,
+}
+
+impl FuckApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_fonts(&cc.egui_ctx);
+        cc.egui_ctx.set_visuals(egui::Visuals::light());
+        let (tx, rx) = mpsc::channel();
+        let mut app = FuckApp {
+            archive: None,
+            archive_pw: None,
+            selected: None,
+            status: "就绪 · 拖入文件或文件夹开始压缩，或用「文件 → 打开压缩包」".to_string(),
+            running: false,
+            tx,
+            rx,
+            started: Instant::now(),
+            modal: Modal::None,
+        };
+        if let Some(arg) = std::env::args_os().nth(1) {
+            let p = PathBuf::from(arg);
+            if p.is_file() && looks_like_archive(&p) {
+                app.begin_open(&cc.egui_ctx, p, None);
+            }
+        }
+        app
+    }
+
+    fn begin_open(&mut self, ctx: &egui::Context, path: PathBuf, pw: Option<String>) {
+        if let Ok(info) = fuck_core::format::fuck_info(&path) {
+            if info.encrypted && pw.is_none() {
+                self.modal = Modal::Password(PasswordDialog {
+                    prompt: format!("「{}」已加密，请输入密码：", file_name_of(&path)),
+                    input: String::new(),
+                    err: None,
+                    action: Pending::List(path),
+                });
+                return;
+            }
+        }
+        self.running = true;
+        self.started = Instant::now();
+        self.status = format!("正在打开 {} …", file_name_of(&path));
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = build_view(&path, pw.as_deref());
+            let _ = tx.send(TaskOut::Listed(res));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn begin_extract_flow(&mut self, ctx: &egui::Context, archive: PathBuf) {
+        let is_enc = fuck_core::format::fuck_info(&archive)
+            .map(|i| i.encrypted)
+            .unwrap_or(false);
+        let Some(dest) = rfd::FileDialog::new()
+            .set_title("解压到文件夹")
+            .pick_folder()
+        else {
+            return;
+        };
+        if is_enc {
+            self.modal = Modal::Password(PasswordDialog {
+                prompt: format!("「{}」已加密，请输入密码：", file_name_of(&archive)),
+                input: String::new(),
+                err: None,
+                action: Pending::Extract { archive, dest },
+            });
+            return;
+        }
+        self.spawn_extract(ctx, archive, dest, None);
+    }
+
+    fn spawn_extract(&mut self, ctx: &egui::Context, archive: PathBuf, dest: PathBuf, pw: Option<String>) {
+        self.running = true;
+        self.started = Instant::now();
+        self.status = format!("正在解压 {} …", file_name_of(&archive));
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = match fuck_core::extract(&archive, &dest, pw.as_deref()) {
+                Ok(s) => Ok(format!(
+                    "解压完成 · {} 个文件 → {}",
+                    s.files,
+                    dest.display()
+                )),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(TaskOut::Extracted(res));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn begin_test(&mut self, ctx: &egui::Context, archive: PathBuf, pw: Option<String>) {
+        if fuck_core::format::fuck_info(&archive)
+            .map(|i| i.encrypted)
+            .unwrap_or(false)
+            && pw.is_none()
+        {
+            self.modal = Modal::Password(PasswordDialog {
+                prompt: format!("「{}」已加密，请输入密码后测试：", file_name_of(&archive)),
+                input: String::new(),
+                err: None,
+                action: Pending::Test(archive),
+            });
+            return;
+        }
+        self.spawn_test(ctx, archive, pw);
+    }
+
+    fn spawn_test(&mut self, ctx: &egui::Context, archive: PathBuf, pw: Option<String>) {
+        self.running = true;
+        self.started = Instant::now();
+        self.status = format!("正在测试 {} …", file_name_of(&archive));
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<String, String> {
+                let tmp = std::env::temp_dir().join(format!(
+                    "fuck_gui_test_{}_{}",
+                    std::process::id(),
+                    Instant::now().elapsed().as_nanos()
+                ));
+                let r = fuck_core::extract(&archive, &tmp, pw.as_deref());
+                let _ = std::fs::remove_dir_all(&tmp);
+                match r {
+                    Ok(s) => Ok(format!("测试通过 · {} 个文件校验一致（CRC32 + SHA-256）", s.files)),
+                    Err(e) => Err(format!("测试失败：{}", e)),
+                }
+            })();
+            let _ = tx.send(TaskOut::Tested(res));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn open_compress_dialog(&mut self, inputs: Vec<PathBuf>) {
+        if inputs.is_empty() {
+            return;
+        }
+        let first = &inputs[0];
+        let (parent, base) = match (first.parent(), first.file_name()) {
+            (Some(p), Some(n)) if !p.as_os_str().is_empty() => (p.to_path_buf(), n.to_string_lossy().to_string()),
+            (_, Some(n)) => (
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                n.to_string_lossy().to_string(),
+            ),
+            _ => (PathBuf::from("."), "archive".to_string()),
+        };
+        let out = parent.join(format!("{}.fuck", base));
+        self.modal = Modal::Compress(CompressDialog {
+            inputs,
+            fmt_idx: 0,
+            strat_idx: 0,
+            out_path: out.to_string_lossy().to_string(),
+            use_pw: false,
+            pw: String::new(),
+            pw2: String::new(),
+            err: None,
+        });
+    }
+
+    fn start_compress(&mut self, ctx: &egui::Context, d: CompressDialog) {
+        self.running = true;
+        self.started = Instant::now();
+        let fmt = match d.fmt_idx {
+            0 => Format::Fuck,
+            1 => Format::Zip,
+            _ => Format::TarGz,
+        };
+        let strat = match d.strat_idx {
+            0 => Strategy::Size,
+            1 => Strategy::Fast,
+            _ => Strategy::Store,
+        };
+        let out = PathBuf::from(d.out_path.trim());
+        if out.as_os_str().is_empty() {
+            return;
+        }
+        let pw = if d.use_pw && fmt == Format::Fuck {
+            Some(d.pw.clone())
+        } else {
+            None
+        };
+        self.status = format!("正在压缩 {} 项 → {} …", d.inputs.len(), file_name_of(&out));
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        let inputs = d.inputs.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<(ArchiveView, String), String> {
+                let sum = fuck_core::compress(&inputs, &out, Some(fmt), pw.as_deref(), strat, None)?;
+                let view = build_view(&out, pw.as_deref())?;
+                let saved = if sum.raw_bytes > 0 {
+                    (1.0 - sum.out_bytes as f64 / sum.raw_bytes as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let line = format!(
+                    "已完成 · {} 个文件 · {} → {} · 省 {:.1}% · 用时 {} s{}",
+                    sum.files,
+                    human(sum.raw_bytes),
+                    human(sum.out_bytes),
+                    saved,
+                    (sum.elapsed_ms as f64 / 1000.0 * 10.0).round() / 10.0,
+                    if sum.encrypted { " · 已加密" } else { "" }
+                );
+                Ok((view, line))
+            })();
+            let _ = tx.send(TaskOut::Compressed(res));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn poll_tasks(&mut self) {
+        while let Ok(out) = self.rx.try_recv() {
+            self.running = false;
+            match out {
+                TaskOut::Listed(Ok(v)) => {
+                    self.status = view_status(&v);
+                    self.archive = Some(v);
+                    self.selected = None;
+                }
+                TaskOut::Listed(Err(e)) => {
+                    if e.contains("password required") || e.contains("wrong password") {
+                        if let Some(p) = self.archive.take().map(|a| a.path) {
+                            let _ = p;
+                        }
+                        self.status = "需要密码".to_string();
+                        self.modal = Modal::Message {
+                            title: "需要密码".into(),
+                            text: e,
+                        };
+                    } else {
+                        self.status = format!("打开失败：{}", e);
+                        self.modal = Modal::Message {
+                            title: "打不开这个压缩包".into(),
+                            text: e,
+                        };
+                    }
+                }
+                TaskOut::Compressed(Ok((v, line))) => {
+                    self.status = line;
+                    self.archive_pw = None;
+                    self.archive = Some(v);
+                    self.selected = None;
+                }
+                TaskOut::Compressed(Err(e)) => {
+                    self.status = format!("压缩失败：{}", e);
+                    self.modal = Modal::Message {
+                        title: "压缩失败".into(),
+                        text: e,
+                    };
+                }
+                TaskOut::Extracted(Ok(m)) => self.status = m,
+                TaskOut::Extracted(Err(e)) => {
+                    self.status = format!("解压失败：{}", e);
+                    self.modal = Modal::Message {
+                        title: "解压失败".into(),
+                        text: e,
+                    };
+                }
+                TaskOut::Tested(Ok(m)) => self.status = m,
+                TaskOut::Tested(Err(e)) => {
+                    self.status = e.clone();
+                    self.modal = Modal::Message {
+                        title: "测试结果".into(),
+                        text: e,
+                    };
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for FuckApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_tasks();
+
+        // drag & drop
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            if dropped.len() == 1 && dropped[0].is_file() && looks_like_archive(&dropped[0]) {
+                self.begin_open(ctx, dropped[0].clone(), None);
+            } else {
+                self.open_compress_dialog(dropped);
+            }
+        }
+
+        // ---------------- blue bar ----------------
+        let mut act: Option<MenuAct> = None;
+        egui::TopBottomPanel::top("bluebar")
+            .frame(egui::Frame::new().fill(C_BLUE))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+                let p = ui.painter();
+                let lr = Rect::from_min_size(rect.left_center() + Vec2::new(12.0, -9.0), Vec2::splat(18.0));
+                p.rect_filled(lr, CornerRadius::same(4), Color32::from_white_alpha(50));
+                p.text(lr.center(), Align2::CENTER_CENTER, "F", font(11.0), Color32::WHITE);
+                let title = match &self.archive {
+                    Some(a) => format!("Fuck压缩 — {}", a.file_name()),
+                    None => "Fuck压缩".to_string(),
+                };
+                p.text(
+                    Pos2::new(rect.left() + 38.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    title,
+                    font(12.5),
+                    Color32::WHITE,
+                );
+                p.text(
+                    Pos2::new(rect.right() - 12.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    "v0.4.0 · 自研引擎 FCM · LZC · BCJ",
+                    font(11.5),
+                    Color32::from_white_alpha(220),
+                );
+            });
+
+        // ---------------- menu row ----------------
+        egui::TopBottomPanel::top("menubar")
+            .frame(
+                egui::Frame::new()
+                    .fill(C_PANEL)
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .stroke(Stroke::new(1.0_f32, C_LINE)),
+            )
+            .show(ctx, |ui| {
+                egui::MenuBar::new().ui(ui, |ui| {
+                    ui.menu_button("文件", |ui| {
+                        if ui.button("打开压缩包…").clicked() {
+                            act = Some(MenuAct::OpenArchive);
+                            ui.close();
+                        }
+                        if ui.button("添加压缩…").clicked() {
+                            act = Some(MenuAct::AddCompress);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("退出").clicked() {
+                            act = Some(MenuAct::Quit);
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button("压缩", |ui| {
+                        if ui.button("开始压缩…").clicked() {
+                            act = Some(MenuAct::AddCompress);
+                            ui.close();
+                        }
+                        if ui.button("解压到…").clicked() {
+                            act = Some(MenuAct::Extract);
+                            ui.close();
+                        }
+                        if ui.button("测试压缩包").clicked() {
+                            act = Some(MenuAct::Test);
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button("查看", |ui| {
+                        if ui.button("刷新").clicked() {
+                            act = Some(MenuAct::Refresh);
+                            ui.close();
+                        }
+                        if ui.button("压缩报告").clicked() {
+                            act = Some(MenuAct::Report);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("清空列表").clicked() {
+                            act = Some(MenuAct::Clear);
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button("工具", |ui| {
+                        if ui.button("清空当前列表").clicked() {
+                            act = Some(MenuAct::Clear);
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button("帮助", |ui| {
+                        if ui.button("关于 Fuck压缩").clicked() {
+                            act = Some(MenuAct::About);
+                            ui.close();
+                        }
+                    });
+                });
+            });
+
+        // ---------------- toolbar ----------------
+        let has_arc = self.archive.is_some();
+        egui::TopBottomPanel::top("toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(C_SOFT)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .stroke(Stroke::new(1.0_f32, C_LINE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if toolbar_btn(ui, TIcon::Cube, "添加压缩", true, true) {
+                        act = Some(MenuAct::AddCompress);
+                    }
+                    if toolbar_btn(ui, TIcon::Tray, "解压到…", false, has_arc) {
+                        act = Some(MenuAct::Extract);
+                    }
+                    if toolbar_btn(ui, TIcon::Search, "查看", false, true) {
+                        act = Some(MenuAct::OpenArchive);
+                    }
+                    toolbar_sep(ui);
+                    if toolbar_btn(ui, TIcon::Trash, "清空", false, has_arc) {
+                        act = Some(MenuAct::Clear);
+                    }
+                    if toolbar_btn(ui, TIcon::Report, "压缩报告", false, has_arc) {
+                        act = Some(MenuAct::Report);
+                    }
+                    toolbar_sep(ui);
+                    if toolbar_btn(ui, TIcon::Check, "测试", false, has_arc) {
+                        act = Some(MenuAct::Test);
+                    }
+                });
+            });
+
+        // ---------------- path bar ----------------
+        egui::TopBottomPanel::top("pathbar")
+            .frame(egui::Frame::new().fill(C_PANEL))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+                let p = ui.painter();
+                p.line_segment(
+                    [Pos2::new(rect.left(), rect.bottom()), Pos2::new(rect.right(), rect.bottom())],
+                    Stroke::new(1.0_f32, C_LINE),
+                );
+                p.text(Pos2::new(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, "位置：", font(12.5), C_MUTED);
+                let pill_text = match &self.archive {
+                    Some(a) => format!("此电脑 › {}", a.file_name()),
+                    None => "此电脑".to_string(),
+                };
+                let galley = ui.fonts(|f| f.layout_no_wrap(pill_text.clone(), font(12.5), C_PILL_FG));
+                let pw = galley.size().x + 20.0;
+                let pr = Rect::from_min_size(Pos2::new(rect.left() + 56.0, rect.center().y - 10.0), Vec2::new(pw, 20.0));
+                p.rect_filled(pr, CornerRadius::same(5), C_PILL_BG);
+                p.rect_stroke(pr, CornerRadius::same(5), Stroke::new(1.0_f32, C_PILL_LINE), StrokeKind::Inside);
+                p.text(pr.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, pill_text, font(12.5), C_PILL_FG);
+                let right = match &self.archive {
+                    Some(a) => format!("{} 个文件 · {} 个文件夹", a.files, a.dirs),
+                    None => String::new(),
+                };
+                p.text(Pos2::new(rect.right() - 14.0, rect.center().y), Align2::RIGHT_CENTER, right, font(12.0), C_MUTED);
+            });
+
+        // ---------------- status bar ----------------
+        egui::TopBottomPanel::bottom("statusbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(C_SOFT)
+                    .inner_margin(egui::Margin::symmetric(14, 7))
+                    .stroke(Stroke::new(1.0_f32, C_LINE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // progress bar 170x8
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(170.0, 12.0), Sense::hover());
+                    let p = ui.painter();
+                    let bar = Rect::from_min_size(Pos2::new(r.left(), r.center().y - 4.0), Vec2::new(170.0, 8.0));
+                    p.rect_filled(bar, CornerRadius::same(4), Color32::from_rgb(0xd8, 0xe0, 0xe7));
+                    if self.running {
+                        let t = self.started.elapsed().as_secs_f32();
+                        let phase = (t * 0.6).fract();
+                        let seg_w = 56.0_f32;
+                        let x = bar.left() + (bar.width() + seg_w) * phase - seg_w;
+                        let clip = bar.intersect(Rect::from_min_max(Pos2::new(bar.left(), bar.top()), Pos2::new(bar.right(), bar.bottom())));
+                        let fr = Rect::from_min_max(Pos2::new(x, bar.top()), Pos2::new(x + seg_w, bar.bottom())).intersect(clip);
+                        if fr.is_positive() {
+                            p.rect_filled(fr, CornerRadius::same(4), C_BLUE);
+                        }
+                    } else if self.archive.is_some() {
+                        p.rect_filled(bar, CornerRadius::same(4), C_BLUE);
+                    }
+                    let secs = self.started.elapsed().as_secs_f32();
+                    let text = if self.running {
+                        format!("{}  {:.1} 秒", self.status, secs)
+                    } else {
+                        self.status.clone()
+                    };
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(text).size(12.0).color(C_FG));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("v0.4.0 · 自研引擎（FCM · LZC · BCJ）")
+                                .size(11.5)
+                                .color(C_MUTED),
+                        );
+                    });
+                });
+            });
+
+        // ---------------- central ----------------
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(C_PANEL))
+            .show(ctx, |ui| {
+                if let Some(a) = &self.archive {
+                    draw_table(ui, a, &mut self.selected);
+                } else {
+                    draw_empty_state(ui, &mut act);
+                }
+            });
+
+        // ---------------- menu actions ----------------
+        if let Some(a) = act {
+            match a {
+                MenuAct::OpenArchive => {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_title("打开压缩包")
+                        .add_filter("压缩包", &["fuck", "zip", "tar", "tgz", "gz"])
+                        .add_filter("所有文件", &["*"])
+                        .pick_file()
+                    {
+                        self.begin_open(ctx, p, None);
+                    }
+                }
+                MenuAct::AddCompress => {
+                    if let Some(files) = rfd::FileDialog::new()
+                        .set_title("选择要压缩的文件（可多选）")
+                        .pick_files()
+                    {
+                        self.open_compress_dialog(files);
+                    } else if let Some(dir) = rfd::FileDialog::new()
+                        .set_title("或选择一个文件夹")
+                        .pick_folder()
+                    {
+                        self.open_compress_dialog(vec![dir]);
+                    }
+                }
+                MenuAct::Extract => {
+                    if let Some(a) = self.archive.clone() {
+                        self.begin_extract_flow(ctx, a.path.clone());
+                    } else if let Some(p) = rfd::FileDialog::new()
+                        .set_title("选择要解压的压缩包")
+                        .pick_file()
+                    {
+                        self.begin_extract_flow(ctx, p);
+                    }
+                }
+                MenuAct::Test => {
+                    if let Some(a) = self.archive.clone() {
+                        let pw = self.archive_pw.clone();
+                        self.begin_test(ctx, a.path.clone(), pw);
+                    }
+                }
+                MenuAct::Refresh => {
+                    if let Some(a) = self.archive.clone() {
+                        let pw = self.archive_pw.clone();
+                        self.begin_open(ctx, a.path.clone(), pw);
+                    }
+                }
+                MenuAct::Report => {
+                    if let Some(a) = self.archive.clone() {
+                        self.modal = Modal::Info(build_report(&a));
+                    }
+                }
+                MenuAct::Clear => {
+                    self.archive = None;
+                    self.archive_pw = None;
+                    self.selected = None;
+                    self.status = "就绪 · 拖入文件或文件夹开始压缩，或用「文件 → 打开压缩包」".to_string();
+                }
+                MenuAct::About => {
+                    self.modal = Modal::Message {
+                        title: "关于 Fuck压缩".into(),
+                        text: "Fuck压缩 v0.4.0\n自研压缩引擎：FCM 上下文混合 · LZC · BCJ · DEFLATE\n容器：.fuck（原生，分段 payload）· zip · tar · tar.gz\n加密：XChaCha20-Poly1305 + Argon2id".into(),
+                    };
+                }
+                MenuAct::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        self.draw_modals(ctx);
+
+        if self.running {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+}
+
+impl FuckApp {
+    fn draw_modals(&mut self, ctx: &egui::Context) {
+        let modal = std::mem::replace(&mut self.modal, Modal::None);
+        match modal {
+            Modal::None => {}
+            Modal::Message { title, text } => {
+                let mut close = false;
+                egui::Modal::new(egui::Id::new("msg_modal")).show(ctx, |ui| {
+                    ui.set_width(380.0);
+                    ui.label(egui::RichText::new(&title).size(15.0).strong().color(C_FG));
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(&text).size(12.5).color(C_FG));
+                    ui.add_space(14.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(primary_button("确定")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if !close {
+                    self.modal = Modal::Message { title, text };
+                }
+            }
+            Modal::Info(text) => {
+                let mut close = false;
+                egui::Modal::new(egui::Id::new("info_modal")).show(ctx, |ui| {
+                    ui.set_width(420.0);
+                    ui.label(egui::RichText::new("压缩报告").size(15.0).strong().color(C_FG));
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(&text).size(12.5).color(C_FG));
+                    ui.add_space(14.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(primary_button("关闭")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if !close {
+                    self.modal = Modal::Info(text);
+                }
+            }
+            Modal::Password(mut d) => {
+                let mut done = false;
+                let mut submit = false;
+                egui::Modal::new(egui::Id::new("pw_modal")).show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    ui.label(egui::RichText::new("输入密码").size(15.0).strong().color(C_FG));
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(&d.prompt).size(12.5).color(C_MUTED));
+                    ui.add_space(6.0);
+                    let e = ui.add(
+                        egui::TextEdit::singleline(&mut d.input)
+                            .password(true)
+                            .hint_text("密码")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if e.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+                    if let Some(err) = &d.err {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(err).size(12.0).color(Color32::from_rgb(0xb3, 0x2d, 0x2d)));
+                    }
+                    ui.add_space(14.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(primary_button("确定")).clicked() {
+                            submit = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            done = true;
+                        }
+                    });
+                });
+                if done {
+                    // cancelled
+                } else if submit {
+                    let pw = d.input.clone();
+                    match &d.action {
+                        Pending::List(path) => {
+                            self.archive_pw = Some(pw.clone());
+                            self.begin_open(ctx, path.clone(), Some(pw));
+                        }
+                        Pending::Extract { archive, dest } => {
+                            self.spawn_extract(ctx, archive.clone(), dest.clone(), Some(pw));
+                        }
+                        Pending::Test(path) => {
+                            self.spawn_test(ctx, path.clone(), Some(pw));
+                        }
+                    }
+                } else {
+                    self.modal = Modal::Password(d);
+                }
+            }
+            Modal::Compress(mut d) => {
+                let mut cancel = false;
+                let mut go = false;
+                egui::Modal::new(egui::Id::new("compress_modal")).show(ctx, |ui| {
+                    ui.set_width(430.0);
+                    ui.label(egui::RichText::new("新建压缩包").size(15.0).strong().color(C_FG));
+                    ui.add_space(6.0);
+                    let names: Vec<String> = d
+                        .inputs
+                        .iter()
+                        .take(3)
+                        .map(|p| file_name_of(p))
+                        .collect();
+                    let more = if d.inputs.len() > 3 {
+                        format!(" 等 {} 项", d.inputs.len())
+                    } else {
+                        String::new()
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("将压缩：{}{}", names.join("、"), more))
+                            .size(12.5)
+                            .color(C_MUTED),
+                    );
+                    ui.add_space(10.0);
+                    egui::Grid::new("cgrid")
+                        .num_columns(2)
+                        .spacing([10.0, 9.0])
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("压缩格式").size(12.5).color(C_MUTED));
+                            egui::ComboBox::from_id_salt("fmt")
+                                .width(260.0)
+                                .selected_text([".fuck 原生（体积最小）", "zip（通用兼容）", "tar.gz"][d.fmt_idx])
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut d.fmt_idx, 0, ".fuck 原生（体积最小）");
+                                    ui.selectable_value(&mut d.fmt_idx, 1, "zip（通用兼容）");
+                                    ui.selectable_value(&mut d.fmt_idx, 2, "tar.gz");
+                                });
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("压缩方式").size(12.5).color(C_MUTED));
+                            egui::ComboBox::from_id_salt("strat")
+                                .width(260.0)
+                                .selected_text(
+                                    ["标准 · 体积最小（推荐）", "快一点（LZC）", "不压缩（仅打包）"][d.strat_idx],
+                                )
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut d.strat_idx, 0, "标准 · 体积最小（推荐）");
+                                    ui.selectable_value(&mut d.strat_idx, 1, "快一点（LZC）");
+                                    ui.selectable_value(&mut d.strat_idx, 2, "不压缩（仅打包）");
+                                });
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("输出到").size(12.5).color(C_MUTED));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut d.out_path)
+                                        .desired_width(188.0),
+                                );
+                                if ui.button("浏览…").clicked() {
+                                    let name = Path::new(&d.out_path)
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| "archive.fuck".into());
+                                    let ext = match d.fmt_idx {
+                                        0 => ".fuck",
+                                        1 => ".zip",
+                                        _ => ".tgz",
+                                    };
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .set_title("保存为")
+                                        .set_file_name(&name)
+                                        .add_filter(ext.trim_start_matches('.'), &[ext.trim_start_matches('.')])
+                                        .save_file()
+                                    {
+                                        let mut p = p;
+                                        if p.extension().is_none() {
+                                            p.set_extension(ext.trim_start_matches('.'));
+                                        }
+                                        d.out_path = p.to_string_lossy().to_string();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("加密").size(12.5).color(C_MUTED));
+                            ui.checkbox(&mut d.use_pw, "设置密码（仅 .fuck 支持）");
+                            ui.end_row();
+                        });
+                    if d.use_pw {
+                        if d.fmt_idx != 0 {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("zip / tar.gz 不支持加密，将忽略密码").size(12.0).color(Color32::from_rgb(0x9a, 0x6a, 0x1c)));
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("密码").size(12.5).color(C_MUTED));
+                            ui.add(egui::TextEdit::singleline(&mut d.pw).password(true).desired_width(150.0));
+                            ui.label(egui::RichText::new("确认").size(12.5).color(C_MUTED));
+                            ui.add(egui::TextEdit::singleline(&mut d.pw2).password(true).desired_width(150.0));
+                        });
+                    }
+                    if let Some(err) = &d.err {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(err).size(12.0).color(Color32::from_rgb(0xb3, 0x2d, 0x2d)));
+                    }
+                    ui.add_space(14.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(primary_button("开始压缩")).clicked() {
+                            go = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+                if cancel {
+                    // drop dialog
+                } else if go {
+                    if d.out_path.trim().is_empty() {
+                        d.err = Some("请填写输出路径".into());
+                        self.modal = Modal::Compress(d);
+                    } else if d.use_pw && d.fmt_idx == 0 {
+                        if d.pw.is_empty() {
+                            d.err = Some("密码不能为空".into());
+                            self.modal = Modal::Compress(d);
+                        } else if d.pw != d.pw2 {
+                            d.err = Some("两次输入的密码不一致".into());
+                            self.modal = Modal::Compress(d);
+                        } else {
+                            self.start_compress(ctx, d);
+                        }
+                    } else {
+                        self.start_compress(ctx, d);
+                    }
+                } else {
+                    self.modal = Modal::Compress(d);
+                }
+            }
+        }
+    }
+}
+
+// ---------------- helpers ----------------
+
+fn install_fonts(ctx: &egui::Context) {
+    let candidates = [
+        "C:/Windows/Fonts/Deng.ttf",
+        "C:/Windows/Fonts/Dengb.ttf",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+        "C:/Windows/Fonts/simsun.ttc",
+        "C:/Windows/Fonts/NotoSansSC-VF.ttf",
+    ];
+    for p in candidates {
+        if let Ok(bytes) = std::fs::read(p) {
+            let mut fonts = egui::FontDefinitions::default();
+            let mut fd = egui::FontData::from_owned(bytes);
+            if p.ends_with(".ttc") {
+                fd.index = 0;
+            }
+            fonts.font_data.insert("cjk".to_owned(), Arc::new(fd));
+            for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+                fonts
+                    .families
+                    .entry(fam)
+                    .or_default()
+                    .insert(0, "cjk".to_owned());
+            }
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+}
+
+fn primary_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text.to_string()).color(Color32::WHITE).strong())
+        .fill(C_BLUE)
+        .corner_radius(CornerRadius::same(5))
+        .min_size(Vec2::new(84.0, 30.0))
+}
+
+fn file_name_of(p: &Path) -> String {
+    p.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.to_string_lossy().to_string())
+}
+
+fn human(n: u64) -> String {
+    if n < 1024 {
+        format!("{} B", n)
+    } else if n < 1024 * 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else if n < 1024 * 1024 * 1024 {
+        format!("{:.2} MB", n as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", n as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn looks_like_archive(p: &Path) -> bool {
+    if let Ok(mut f) = std::fs::File::open(p) {
+        use std::io::Read;
+        let mut head = [0u8; 512];
+        let n = f.read(&mut head).unwrap_or(0);
+        return fuck_core::detect_format(&head[..n]).is_ok();
+    }
+    false
+}
+
+fn build_view(path: &Path, pw: Option<&str>) -> Result<ArchiveView, String> {
+    let (fmt, items) = fuck_core::list(path, pw)?;
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut total_raw = 0u64;
+    let mut rows = Vec::with_capacity(items.len());
+    let mut files = 0usize;
+    let mut dirs = 0usize;
+    for it in items {
+        if it.is_dir {
+            dirs += 1;
+        } else {
+            files += 1;
+            total_raw += it.size;
+        }
+        rows.push(Row {
+            name: it.path,
+            size: it.size,
+            comp: it.comp_size,
+            is_dir: it.is_dir,
+        });
+    }
+    let mut encrypted = false;
+    let mut version = None;
+    let mut codec = String::new();
+    if fmt == Format::Fuck {
+        if let Ok(info) = fuck_core::format::fuck_info(path) {
+            encrypted = info.encrypted;
+            version = Some(info.version);
+            codec = fuck_core::format::codec_name(info.payload_codec).to_string();
+        }
+    }
+    Ok(ArchiveView {
+        path: path.to_path_buf(),
+        format: fmt,
+        size,
+        total_raw,
+        files,
+        dirs,
+        rows,
+        encrypted,
+        version,
+        codec,
+    })
+}
+
+fn view_status(v: &ArchiveView) -> String {
+    if v.total_raw == 0 {
+        return format!("已打开 · {} 个文件 · 空归档", v.files);
+    }
+    format!(
+        "已打开 · {} 个文件 · {} → {} · 省 {:.1}%{}",
+        v.files,
+        human(v.total_raw),
+        human(v.size),
+        v.saved_pct(),
+        if v.encrypted { " · 已加密" } else { "" }
+    )
+}
+
+fn build_report(a: &ArchiveView) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("压缩包：{}\n", a.path.display()));
+    s.push_str(&format!(
+        "格式：{}{} · 加密：{}\n",
+        a.format.label(),
+        a.version.map(|v| format!(" v{}", v)).unwrap_or_default(),
+        if a.encrypted { "是" } else { "否" }
+    ));
+    if a.format == Format::Fuck && !a.codec.is_empty() {
+        s.push_str(&format!("载荷编码：{}\n", a.codec));
+    }
+    s.push_str(&format!("文件：{} 个 · 文件夹：{} 个\n", a.files, a.dirs));
+    s.push_str(&format!("原始大小：{}（{} B）\n", human(a.total_raw), a.total_raw));
+    s.push_str(&format!("压缩后大小：{}（{} B）\n", human(a.size), a.size));
+    if a.total_raw > 0 {
+        s.push_str(&format!("体积减少：{:.1}%\n", a.saved_pct()));
+    }
+    s
+}
+
+fn is_text_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "txt" | "md" | "rs" | "py" | "json" | "xml" | "html" | "htm" | "css" | "js" | "ts" | "c" | "h"
+            | "cpp" | "hpp" | "go" | "java" | "log" | "csv" | "yml" | "yaml" | "toml" | "ini" | "doc"
+            | "docx" | "pdf" | "xls" | "xlsx" | "ppt" | "pptx" | "rtf"
+    )
+}
+fn is_exe_ext(ext: &str) -> bool {
+    matches!(ext, "exe" | "dll" | "sys" | "ocx" | "so" | "msi" | "bat" | "cmd" | "ps1" | "com")
+}
+fn is_zip_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "zip" | "fuck" | "gz" | "tgz" | "tar" | "7z" | "rar" | "bz2" | "xz" | "zst" | "z" | "cab" | "iso"
+    )
+}
+
+fn row_kind(r: &Row) -> (&'static str, Color32) {
+    if r.is_dir {
+        return ("D", ICON_FOLDER);
+    }
+    let name = r.name.trim_end_matches('/');
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let base = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+    if base == "hosts" || base == "services" || base.starts_with(' ') {
+        return ("T", ICON_TEXT);
+    }
+    if is_exe_ext(&ext) {
+        ("EX", ICON_EXE)
+    } else if is_text_ext(&ext) {
+        ("T", ICON_TEXT)
+    } else if is_zip_ext(&ext) {
+        ("Z", ICON_ZIP)
+    } else {
+        ("?", Color32::from_rgb(0x8a, 0x99, 0xa6))
+    }
+}
+
+// ---------------- toolbar ----------------
+
+#[derive(Clone, Copy)]
+enum TIcon {
+    Cube,
+    Tray,
+    Search,
+    Trash,
+    Report,
+    Check,
+}
+
+fn toolbar_btn(ui: &mut egui::Ui, icon: TIcon, label: &str, primary: bool, enabled: bool) -> bool {
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font(12.5), C_FG));
+    let w = galley.size().x + 22.0 + 15.0 + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), if enabled { Sense::click() } else { Sense::hover() });
+    let hovered = enabled && resp.hovered();
+    let p = ui.painter();
+    let (bg, fg, ic) = if primary {
+        let bg = if hovered { C_BLUE_DARK } else { C_BLUE };
+        (Some(bg), Color32::WHITE, Color32::WHITE)
+    } else if hovered {
+        (Some(Color32::from_rgb(0xe7, 0xee, 0xf8)), C_FG, C_FG)
+    } else {
+        (None, if enabled { C_FG } else { Color32::from_rgb(0xa8, 0xb4, 0xbe) }, if enabled { Color32::from_rgb(0x3b, 0x4b, 0x58) } else { Color32::from_rgb(0xa8, 0xb4, 0xbe) })
+    };
+    if let Some(bg) = bg {
+        p.rect_filled(rect, CornerRadius::same(5), bg);
+    }
+    let ic_center = Pos2::new(rect.left() + 16.0, rect.center().y);
+    paint_ticon(p, ic_center, icon, ic);
+    p.text(
+        Pos2::new(rect.left() + 30.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font(12.5),
+        fg,
+    );
+    if enabled && resp.clicked() {
+        ui.ctx().request_repaint();
+        return true;
+    }
+    false
+}
+
+fn toolbar_sep(ui: &mut egui::Ui) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(13.0, 22.0), Sense::hover());
+    ui.painter().line_segment(
+        [Pos2::new(r.center().x, r.top() + 2.0), Pos2::new(r.center().x, r.bottom() - 2.0)],
+        Stroke::new(1.0_f32, Color32::from_rgb(0xd9, 0xe0, 0xe7)),
+    );
+}
+
+fn paint_ticon(p: &egui::Painter, c: Pos2, ic: TIcon, col: Color32) {
+    let s = Stroke::new(1.7_f32, col);
+    let o = |dx: f32, dy: f32| Pos2::new(c.x + dx, c.y + dy);
+    match ic {
+        TIcon::Cube => {
+            p.add(egui::Shape::closed_line(
+                vec![o(0.0, -7.0), o(6.2, -3.4), o(6.2, 3.6), o(0.0, 7.0), o(-6.2, 3.6), o(-6.2, -3.4)],
+                s,
+            ));
+            p.line_segment([o(-6.2, -3.4), o(0.0, 0.2)], s);
+            p.line_segment([o(6.2, -3.4), o(0.0, 0.2)], s);
+            p.line_segment([o(0.0, 0.2), o(0.0, 7.0)], s);
+        }
+        TIcon::Tray => {
+            p.add(egui::Shape::line(vec![o(-6.0, 2.0), o(-6.0, 6.0), o(6.0, 6.0), o(6.0, 2.0)], s));
+            p.line_segment([o(0.0, -6.0), o(0.0, 3.0)], s);
+            p.add(egui::Shape::line(vec![o(-3.4, 0.0), o(0.0, 3.2), o(3.4, 0.0)], s));
+        }
+        TIcon::Search => {
+            p.circle_stroke(o(-1.0, -1.0), 4.8, s);
+            p.line_segment([o(2.6, 2.6), o(6.0, 6.0)], s);
+        }
+        TIcon::Trash => {
+            p.line_segment([o(-6.0, -4.6), o(6.0, -4.6)], s);
+            p.add(egui::Shape::line(vec![o(-2.2, -4.6), o(-2.2, -6.6), o(2.2, -6.6), o(2.2, -4.6)], s));
+            p.add(egui::Shape::line(vec![o(-4.6, -4.6), o(-3.8, 6.2), o(3.8, 6.2), o(4.6, -4.6)], s));
+            p.line_segment([o(-1.5, -1.2), o(-1.5, 3.4)], s);
+            p.line_segment([o(1.5, -1.2), o(1.5, 3.4)], s);
+        }
+        TIcon::Report => {
+            p.rect_stroke(Rect::from_center_size(o(0.0, 0.0), Vec2::new(11.0, 13.0)), CornerRadius::same(1), s, StrokeKind::Middle);
+            p.line_segment([o(-3.2, -2.6), o(3.2, -2.6)], s);
+            p.line_segment([o(-3.2, 0.0), o(3.2, 0.0)], s);
+            p.line_segment([o(-3.2, 2.6), o(1.4, 2.6)], s);
+        }
+        TIcon::Check => {
+            p.add(egui::Shape::line(vec![o(-5.4, 0.2), o(-1.6, 4.0), o(5.6, -4.0)], s));
+        }
+    }
+}
+
+// ---------------- central views ----------------
+
+fn draw_empty_state(ui: &mut egui::Ui, act: &mut Option<MenuAct>) {
+    let full = ui.available_rect_before_wrap();
+    let p = ui.painter();
+    // subtle icon
+    let c = Pos2::new(full.center().x, full.center().y - 56.0);
+    let s = Stroke::new(2.0_f32, Color32::from_rgb(0xb3, 0xc1, 0xcc));
+    p.add(egui::Shape::closed_line(
+        vec![
+            Pos2::new(c.x, c.y - 26.0),
+            Pos2::new(c.x + 24.0, c.y - 13.0),
+            Pos2::new(c.x + 24.0, c.y + 13.0),
+            Pos2::new(c.x, c.y + 26.0),
+            Pos2::new(c.x - 24.0, c.y + 13.0),
+            Pos2::new(c.x - 24.0, c.y - 13.0),
+        ],
+        s,
+    ));
+    p.line_segment([Pos2::new(c.x - 24.0, c.y - 13.0), Pos2::new(c.x, c.y + 1.0)], s);
+    p.line_segment([Pos2::new(c.x + 24.0, c.y - 13.0), Pos2::new(c.x, c.y + 1.0)], s);
+    p.line_segment([Pos2::new(c.x, c.y + 1.0), Pos2::new(c.x, c.y + 26.0)], s);
+
+    let mut add = false;
+    let mut open = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space((full.height() * 0.30).max(40.0));
+        ui.label(egui::RichText::new("拖入文件或文件夹，开始压缩").size(15.5).strong().color(C_FG));
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("默认生成 .fuck（体积最小），也可以选择 zip / tar.gz；或打开已有压缩包查看")
+                .size(12.5)
+                .color(C_MUTED),
+        );
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            let total_w = 190.0;
+            ui.add_space((ui.available_width() - total_w).max(0.0) / 2.0);
+            if ui.add(primary_button("添加压缩…")).clicked() {
+                add = true;
+            }
+            if ui.button("打开压缩包…").clicked() {
+                open = true;
+            }
+        });
+        ui.add_space(18.0);
+        ui.label(egui::RichText::new("v0.4.0 · 支持 .fuck / .zip / .tar / .tar.gz").size(11.5).color(C_DIM));
+    });
+    if add {
+        *act = Some(MenuAct::AddCompress);
+    }
+    if open {
+        *act = Some(MenuAct::OpenArchive);
+    }
+}
+
+fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>) {
+    let w = ui.available_width();
+    // columns
+    let c_icon = 26.0;
+    let c_raw = 92.0;
+    let c_comp = 92.0;
+    let c_save = 80.0;
+    let c_type = 96.0;
+    let c_time = 128.0;
+    let c_name = (w - c_icon - c_raw - c_comp - c_save - c_type - c_time - 28.0).max(160.0);
+
+    // header
+    let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+    {
+        let p = ui.painter();
+        p.rect_filled(hrect, CornerRadius::ZERO, C_SOFT);
+        p.line_segment(
+            [Pos2::new(hrect.left(), hrect.bottom() - 0.5), Pos2::new(hrect.right(), hrect.bottom() - 0.5)],
+            Stroke::new(1.0_f32, C_LINE),
+        );
+        let y = hrect.center().y;
+        let x0 = hrect.left() + 14.0;
+        let hc = Color32::from_rgb(0x6a, 0x7a, 0x88);
+        p.text(Pos2::new(x0 + c_icon, y), Align2::LEFT_CENTER, "名称", font(11.5), hc);
+        let x_raw = x0 + c_icon + c_name + c_raw - 8.0;
+        let x_comp = x_raw + c_comp;
+        let x_save = x_comp + c_save;
+        let x_type = x_save + c_type;
+        let x_time = x_type + c_time;
+        p.text(Pos2::new(x_raw, y), Align2::RIGHT_CENTER, "原始大小", font(11.5), hc);
+        p.text(Pos2::new(x_comp, y), Align2::RIGHT_CENTER, "压缩后", font(11.5), hc);
+        p.text(Pos2::new(x_save, y), Align2::RIGHT_CENTER, "节省", font(11.5), hc);
+        p.text(Pos2::new(x_type, y), Align2::LEFT_CENTER, "类型", font(11.5), hc);
+        p.text(Pos2::new(x_time, y), Align2::LEFT_CENTER, "修改时间", font(11.5), hc);
+    }
+
+    let mut new_sel: Option<usize> = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (i, r) in a.rows.iter().enumerate() {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+                let p = ui.painter();
+                let is_sel = *selected == Some(i);
+                let bg = if is_sel {
+                    C_SEL
+                } else if resp.hovered() {
+                    C_HOVER
+                } else {
+                    C_PANEL
+                };
+                p.rect_filled(rect, CornerRadius::ZERO, bg);
+                p.line_segment(
+                    [Pos2::new(rect.left(), rect.bottom() - 0.5), Pos2::new(rect.right(), rect.bottom() - 0.5)],
+                    Stroke::new(1.0_f32, C_ROWLINE),
+                );
+                let y = rect.center().y;
+                let x0 = rect.left() + 14.0;
+                // icon
+                let (code, col) = row_kind(r);
+                let ir = Rect::from_min_size(Pos2::new(x0, y - 9.0), Vec2::new(18.0, 18.0));
+                p.rect_filled(ir, CornerRadius::same(4), col);
+                p.text(ir.center(), Align2::CENTER_CENTER, code, font(if code.len() > 1 { 7.5 } else { 9.5 }), Color32::WHITE);
+                // name (clipped)
+                let name_rect = Rect::from_min_max(Pos2::new(x0 + c_icon, rect.top()), Pos2::new(x0 + c_icon + c_name - 8.0, rect.bottom()));
+                let np = p.with_clip_rect(name_rect);
+                np.text(Pos2::new(name_rect.left(), y), Align2::LEFT_CENTER, &r.name, font(12.5), C_FG);
+                let x_raw = x0 + c_icon + c_name + c_raw - 8.0;
+                let x_comp = x_raw + c_comp;
+                let x_save = x_comp + c_save;
+                let x_type = x_save + c_type;
+                let x_time = x_type + c_time;
+                if r.is_dir {
+                    p.text(Pos2::new(x_raw, y), Align2::RIGHT_CENTER, "—", font(12.0), C_DIM);
+                    p.text(Pos2::new(x_comp, y), Align2::RIGHT_CENTER, "—", font(12.0), C_DIM);
+                    p.text(Pos2::new(x_save, y), Align2::RIGHT_CENTER, "—", font(12.0), C_DIM);
+                    p.text(Pos2::new(x_type, y), Align2::LEFT_CENTER, "文件夹", font(12.0), C_DIM);
+                    p.text(Pos2::new(x_time, y), Align2::LEFT_CENTER, "—", font(12.0), C_DIM);
+                } else {
+                    p.text(Pos2::new(x_raw, y), Align2::RIGHT_CENTER, human(r.size), font(12.0), C_FG);
+                    match r.comp {
+                        Some(c) => {
+                            p.text(Pos2::new(x_comp, y), Align2::RIGHT_CENTER, human(c), font(12.0), C_FG);
+                            let save = if r.size > 0 { (1.0 - c as f64 / r.size as f64) * 100.0 } else { 0.0 };
+                            p.text(Pos2::new(x_save, y), Align2::RIGHT_CENTER, format!("{:.1}%", save), font(12.0), C_GOOD);
+                        }
+                        None => {
+                            p.text(Pos2::new(x_comp, y), Align2::RIGHT_CENTER, "—", font(12.0), C_DIM);
+                            p.text(Pos2::new(x_save, y), Align2::RIGHT_CENTER, "—", font(12.0), C_DIM);
+                        }
+                    }
+                    let tname = type_name(&r.name);
+                    p.text(Pos2::new(x_type, y), Align2::LEFT_CENTER, tname, font(12.0), C_DIM);
+                    p.text(Pos2::new(x_time, y), Align2::LEFT_CENTER, "—", font(12.0), C_DIM);
+                }
+                if resp.clicked() {
+                    new_sel = Some(i);
+                }
+            }
+            ui.add_space(6.0);
+        });
+    if let Some(i) = new_sel {
+        *selected = Some(i);
+    }
+}
+
+fn type_name(name: &str) -> String {
+    let name = name.trim_end_matches('/');
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "" => "文件".into(),
+        "exe" => "应用程序".into(),
+        "dll" => "应用程序扩展".into(),
+        "txt" => "TXT 文件".into(),
+        "md" => "MD 文件".into(),
+        "pdf" => "PDF 文档".into(),
+        "doc" | "docx" => "Word 文档".into(),
+        "xls" | "xlsx" => "Excel 表格".into(),
+        "zip" | "fuck" => "压缩包".into(),
+        "gz" | "tgz" => "GZ 压缩包".into(),
+        "bin" => "BIN 文件".into(),
+        other => format!("{} 文件", other.to_uppercase()),
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1040.0, 700.0])
+            .with_min_inner_size([880.0, 560.0])
+            .with_title("Fuck压缩"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Fuck压缩",
+        options,
+        Box::new(|cc| Ok(Box::new(FuckApp::new(cc)))),
+    )
+}

@@ -1,0 +1,779 @@
+<title>Fuck压缩 界面模板</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="claude:search" content="Fuck压缩 Windows 桌面软件的 5 个界面设计模板，放在浏览器里对比挑选。顶部标签可切换 清爽卡片、经典工具栏、暗黑终端、侧栏工作台、双栏文件管理器五种风格，每种都展示压缩完成状态、压缩率数据和操作按钮。用来选 GUI 视觉方向，类似压缩软件界面设计稿。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&family=Noto+Sans+SC:wght@400;500;700;900&family=Space+Grotesk:wght@500;600;700&display=swap">
+
+<style>
+/* ---------- 外层展示页：主题化 tokens ---------- */
+:root {
+  --bg: #e9eef2;
+  --surface: #ffffff;
+  --fg: #11202a;
+  --muted: #5b6b76;
+  --line: #d3dbe2;
+  --chip: #dfe6ec;
+  --accent: #0e7490;
+  --accent-fg: #ffffff;
+  --shadow: 0 18px 48px rgba(20, 40, 55, .16), 0 2px 6px rgba(20, 40, 55, .08);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0d1317;
+    --surface: #161f25;
+    --fg: #e6eef2;
+    --muted: #8fa2ad;
+    --line: #27343d;
+    --chip: #1e2a31;
+    --accent: #38bdf8;
+    --accent-fg: #04222e;
+    --shadow: 0 18px 48px rgba(0, 0, 0, .5), 0 2px 6px rgba(0, 0, 0, .35);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0d1317;
+  --surface: #161f25;
+  --fg: #e6eef2;
+  --muted: #8fa2ad;
+  --line: #27343d;
+  --chip: #1e2a31;
+  --accent: #38bdf8;
+  --accent-fg: #04222e;
+  --shadow: 0 18px 48px rgba(0, 0, 0, .5), 0 2px 6px rgba(0, 0, 0, .35);
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: "Noto Sans SC", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 0 56px;
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+}
+.page { max-width: 1120px; margin: 0 auto; }
+
+.top {
+  display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
+  gap: 14px 24px; padding-block: 28px 16px;
+}
+.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.brand .mark {
+  width: 42px; height: 42px; border-radius: 12px; flex: none;
+  background: linear-gradient(145deg, #12819c, #0b5468);
+  color: #fff; display: grid; place-items: center;
+  font: 700 21px/1 "Space Grotesk", sans-serif;
+  box-shadow: 0 6px 16px rgba(14, 116, 144, .35);
+}
+.brand h1 { margin: 0; font-size: 21px; font-weight: 900; letter-spacing: .02em; line-height: 1.25; }
+.brand p { margin: 3px 0 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.top .meta { color: var(--muted); font-size: 12.5px; text-align: right; line-height: 1.6; }
+.top .meta b { color: var(--fg); font-weight: 700; }
+
+/* 切换标签 */
+.tabs {
+  display: flex; gap: 8px; flex-wrap: wrap; padding: 6px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 16px;
+}
+.tab {
+  appearance: none; border: 1.5px solid transparent; background: transparent; color: var(--fg);
+  font: inherit; font-size: 13.5px; cursor: pointer; border-radius: 11px;
+  padding: 9px 12px; display: flex; align-items: center; gap: 8px; white-space: nowrap;
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+.tab .k {
+  width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; flex: none;
+  background: var(--chip); color: var(--muted); font: 700 12px/1 "Space Grotesk", sans-serif;
+}
+.tab:hover { background: var(--chip); }
+.tab[aria-selected="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.tab[aria-selected="true"] .k { background: rgba(255,255,255,.22); color: inherit; }
+.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.desc {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px;
+  margin: 14px 2px 18px; min-height: 26px;
+}
+.desc .name { font-weight: 700; font-size: 15px; }
+.desc .say { color: var(--muted); font-size: 13.5px; line-height: 1.6; }
+.desc .tag {
+  font-size: 11.5px; padding: 2px 8px; border-radius: 999px;
+  background: var(--chip); color: var(--muted);
+}
+
+/* 舞台：等比例缩放固定宽度的桌面窗口示意稿 */
+.stage { width: 100%; }
+.holder { overflow: hidden; border-radius: 14px; }
+.mock {
+  width: 1040px; transform-origin: top left; position: relative;
+  font-family: "Noto Sans SC", "Microsoft YaHei", sans-serif; line-height: 1.4;
+  text-align: left;
+}
+.mock * { font-family: inherit; }
+.win {
+  border-radius: 14px; overflow: hidden;
+  box-shadow: var(--shadow);
+}
+.wc { display: flex; gap: 0; margin-left: auto; align-self: stretch; }
+.wc i {
+  font-style: normal; width: 44px; display: grid; place-items: center;
+  font-size: 13px; color: inherit; opacity: .72;
+}
+.wc i:last-child:hover { background: #e81123; color: #fff; opacity: 1; }
+
+.legend {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px;
+  margin-top: 16px;
+}
+.legend div {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+  padding: 12px 14px; font-size: 12.5px; color: var(--muted); line-height: 1.6;
+}
+.legend b { display: block; color: var(--fg); font-size: 13px; margin-bottom: 2px; }
+@media (max-width: 760px) {
+  .legend { grid-template-columns: 1fr; }
+  .top .meta { text-align: left; }
+}
+
+/* 分段按钮（模板 A / C / E 内用的假交互） */
+.seg { display: inline-flex; background: #e9eef3; border-radius: 9px; padding: 3px; gap: 2px; }
+.seg button {
+  appearance: none; border: 0; background: transparent; font-size: 12.5px; color: #54646f;
+  padding: 6px 12px; border-radius: 7px; cursor: pointer; font-weight: 500; white-space: nowrap;
+}
+.seg button.on { background: #fff; color: #10242b; font-weight: 700; box-shadow: 0 1px 3px rgba(15,35,45,.16); }
+
+.sw { width: 36px; height: 20px; border-radius: 999px; background: #c9d4dc; position: relative; flex: none; cursor: pointer; }
+.sw::after { content: ""; position: absolute; width: 16px; height: 16px; border-radius: 50%; background: #fff; top: 2px; left: 2px; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: left .15s; }
+.sw.on { background: #0e7490; }
+.sw.on::after { left: 18px; }
+
+/* =========================================================
+   模板 A — 清爽卡片（极简大众）
+   ========================================================= */
+.tA { background: #f2f6f8; color: #10242b; padding: 0 0 26px; }
+.tA .bar { display: flex; align-items: center; height: 38px; padding: 0 0 0 14px; background: #ffffff; border-bottom: 1px solid #e3eaee; font-size: 12.5px; color: #5d6f7a; }
+.tA .logo { width: 20px; height: 20px; border-radius: 6px; background: #0f766e; color: #fff; display: grid; place-items: center; font: 700 11px/1 "Space Grotesk", sans-serif; margin-right: 8px; }
+.tA .wrap { width: 720px; margin: 0 auto; padding-top: 34px; }
+.tA .head { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 22px; }
+.tA h2 { margin: 0; font-size: 27px; font-weight: 900; letter-spacing: -.01em; }
+.tA .head p { margin: 6px 0 0; color: #5d6f7a; font-size: 13.5px; }
+.tA .ver { font: 600 12px/1 "Space Grotesk", sans-serif; color: #0f766e; background: #dcefed; padding: 6px 10px; border-radius: 999px; }
+.tA .drop {
+  border: 2px dashed #b9cbd3; border-radius: 20px; background: #fff;
+  padding: 34px 24px 22px; text-align: center; position: relative;
+}
+.tA .drop svg { width: 46px; height: 46px; }
+.tA .dt { font-size: 16.5px; font-weight: 700; margin-top: 10px; }
+.tA .ds { font-size: 12.5px; color: #6b7c86; margin-top: 4px; }
+.tA .ds u { color: #0f766e; text-decoration-color: #9fd0c8; text-underline-offset: 3px; }
+.tA .picked {
+  margin: 18px auto 0; max-width: 520px; display: flex; align-items: center; gap: 10px;
+  background: #f0f7f6; border: 1px solid #cfe6e2; border-radius: 12px; padding: 9px 12px; text-align: left;
+}
+.tA .picked .fi { width: 30px; height: 30px; border-radius: 8px; background: #0f766e; display: grid; place-items: center; flex: none; }
+.tA .picked b { font-size: 13.5px; }
+.tA .picked em { font-style: normal; font-size: 12px; color: #5d6f7a; margin-left: auto; }
+.tA .picked u { font-size: 12.5px; color: #0f766e; text-decoration: none; font-weight: 700; }
+.tA .opts { display: grid; grid-template-columns: 1fr 1fr; gap: 18px 22px; margin-top: 22px; }
+.tA .opt label { display: block; font-size: 12px; color: #5d6f7a; margin-bottom: 7px; font-weight: 500; }
+.tA .pass { display: flex; align-items: center; gap: 10px; margin-top: 18px; font-size: 13px; }
+.tA .pass em { font-style: normal; color: #7b8b94; font-size: 12px; margin-left: 6px; }
+.tA .go {
+  width: 100%; margin-top: 20px; height: 48px; border: 0; border-radius: 13px;
+  background: #0f766e; color: #fff; font-size: 15px; font-weight: 700; letter-spacing: .02em; cursor: pointer;
+  box-shadow: 0 10px 22px rgba(15, 118, 110, .28);
+}
+.tA .result {
+  margin-top: 22px; background: #fff; border: 1px solid #e1e9ed; border-radius: 18px;
+  padding: 22px 24px; display: grid; grid-template-columns: 250px 1fr; gap: 26px; align-items: center;
+}
+.tA .rl { font-size: 12px; color: #6b7c86; }
+.tA .rl .ok { display: inline-flex; align-items: center; gap: 5px; color: #0f766e; font-weight: 700; font-size: 12px; margin-bottom: 8px; }
+.tA .big { font: 700 54px/1 "Space Grotesk", sans-serif; color: #10242b; letter-spacing: -.02em; display: flex; align-items: baseline; }
+.tA .big span { font-size: 22px; color: #0f766e; margin-left: 3px; }
+.tA .sub { font-size: 12.5px; color: #5d6f7a; margin-top: 8px; }
+.tA .rrow { display: flex; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid #eef2f5; font-size: 13px; }
+.tA .rrow span { color: #6b7c86; }
+.tA .rrow b { font-weight: 700; }
+.tA .rrow b.good { color: #0f766e; }
+.tA .btns { display: flex; gap: 10px; margin-top: 16px; }
+.tA .btns button { flex: 1; height: 38px; border-radius: 10px; border: 1px solid #0f766e; background: #0f766e; color: #fff; font-size: 13px; font-weight: 700; cursor: pointer; }
+.tA .btns button.ghost { background: #fff; color: #0f766e; }
+.tA .recent { margin-top: 24px; }
+.tA .recent h4 { margin: 0 0 10px; font-size: 12.5px; color: #6b7c86; font-weight: 500; }
+.tA .ritem { display: flex; align-items: center; gap: 12px; background: #fff; border: 1px solid #e5ecef; border-radius: 12px; padding: 10px 14px; margin-bottom: 8px; font-size: 13px; }
+.tA .ritem .nm { font-weight: 700; }
+.tA .ritem .mt { color: #7b8b94; font-size: 12px; margin-left: auto; font-variant-numeric: tabular-nums; }
+
+/* =========================================================
+   模板 B — 经典工具栏（信息密集）
+   ========================================================= */
+.tB { background: #eef1f5; color: #18222c; font-size: 13px; }
+.tB .bar { display: flex; align-items: center; height: 34px; background: #1f5fbf; color: #fff; padding-left: 12px; font-size: 12.5px; font-weight: 500; }
+.tB .bar .logo { width: 18px; height: 18px; border-radius: 4px; background: rgba(255,255,255,.2); display: grid; place-items: center; font: 700 10px/1 "Space Grotesk", sans-serif; margin-right: 8px; }
+.tB .bar .wc i { width: 40px; opacity: .9; font-size: 12px; }
+.tB .menu { display: flex; gap: 20px; padding: 7px 14px; background: #fff; border-bottom: 1px solid #dde3e9; font-size: 12.5px; color: #34424e; }
+.tB .menu span:first-child { font-weight: 700; color: #1f5fbf; }
+.tB .tools { display: flex; align-items: center; gap: 4px; background: #f6f8fa; padding: 7px 10px; border-bottom: 1px solid #dde3e9; }
+.tB .tool { display: flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 6px; font-size: 12.5px; color: #2a3844; }
+.tB .tool.primary { background: #1f5fbf; color: #fff; font-weight: 700; }
+.tB .tool svg { width: 15px; height: 15px; }
+.tB .sep { width: 1px; height: 22px; background: #d9e0e7; margin: 0 6px; }
+.tB .path { display: flex; align-items: center; gap: 6px; padding: 7px 14px; background: #fff; font-size: 12.5px; color: #5b6b78; }
+.tB .path b { background: #eaf1fb; border: 1px solid #c9dcf6; color: #1d4f9e; border-radius: 5px; padding: 3px 10px; font-weight: 500; }
+.tB .path .cnt { margin-left: auto; }
+.tB .tbl { background: #fff; }
+.tB .tr { display: grid; grid-template-columns: 26px 1fr 92px 92px 80px 96px 128px; align-items: center; height: 34px; padding: 0 14px; border-bottom: 1px solid #eef1f4; font-variant-numeric: tabular-nums; }
+.tB .th { height: 30px; background: #f6f8fa; color: #6a7a88; font-size: 11.5px; border-bottom: 1px solid #dde3e9; }
+.tB .tr .r { text-align: right; }
+.tB .tr .dim { color: #7c8b98; }
+.tB .tr .good { color: #17724a; font-weight: 700; }
+.tB .tr.sel { background: #e8f1fd; }
+.tB .ic { width: 18px; height: 18px; border-radius: 4px; display: grid; place-items: center; font-size: 10px; font-weight: 700; color: #fff; }
+.tB .ic.f { background: #e2a23b; }
+.tB .ic.t { background: #7f93a6; }
+.tB .ic.e { background: #1f5fbf; }
+.tB .ic.z { background: #6b57c9; }
+.tB .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 12px; }
+.tB .status { display: flex; align-items: center; gap: 14px; padding: 9px 14px; background: #f6f8fa; border-top: 1px solid #dde3e9; font-size: 12px; color: #46535f; }
+.tB .pbar { width: 170px; height: 8px; border-radius: 99px; background: #d8e0e7; overflow: hidden; }
+.tB .pbar i { display: block; height: 100%; width: 100%; background: #1f5fbf; border-radius: 99px; }
+.tB .status b { color: #18222c; }
+.tB .status .right { margin-left: auto; color: #6a7a88; }
+
+/* =========================================================
+   模板 C — 暗黑终端（极客）
+   ========================================================= */
+.tC { background: #15191d; color: #dde4e8; font-size: 13px; }
+.tC .bar { display: flex; align-items: center; height: 38px; background: #101418; border-bottom: 1px solid #262d33; padding-left: 14px; font-size: 12.5px; color: #8d9aa3; }
+.tC .logo { width: 20px; height: 20px; border-radius: 5px; background: #ff8a4c; color: #1a1306; display: grid; place-items: center; font: 700 11px/1 "Space Grotesk", sans-serif; margin-right: 8px; }
+.tC .bar .wc i { color: #8d9aa3; }
+.tC .body { display: grid; grid-template-columns: 330px 1fr; }
+.tC .sum { padding: 30px 26px 26px; border-right: 1px solid #242b31; background: #181d22; }
+.tC .kicker { font: 700 11px/1 "JetBrains Mono", monospace; letter-spacing: .14em; color: #ff8a4c; text-transform: uppercase; }
+.tC .huge { font: 700 72px/1 "Space Grotesk", sans-serif; color: #f2f5f7; letter-spacing: -.03em; margin-top: 16px; display: flex; align-items: baseline; }
+.tC .huge small { font-size: 26px; color: #ff8a4c; margin-left: 4px; font-weight: 600; }
+.tC .lbl { color: #8d9aa3; font-size: 12.5px; margin-top: 8px; line-height: 1.7; }
+.tC .lbl b { color: #dde4e8; font-weight: 600; }
+.tC .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
+.tC .chip { border: 1px solid #2c353d; background: #14181c; border-radius: 7px; padding: 6px 10px; font-size: 11.5px; color: #a9b6bf; font-family: "JetBrains Mono", monospace !important; }
+.tC .chip.hot { border-color: #ff8a4c; color: #ff8a4c; background: #2a1c12; }
+.tC .acts { display: flex; gap: 10px; margin-top: 24px; }
+.tC .acts button { flex: 1; height: 38px; border-radius: 8px; border: 1px solid #ff8a4c; background: #ff8a4c; color: #1a1306; font-weight: 700; font-size: 12.5px; cursor: pointer; }
+.tC .acts button.ghost { background: transparent; color: #dde4e8; border-color: #3a444d; }
+.tC .term { padding: 22px 24px 24px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.tC .termp { display: flex; align-items: center; justify-content: space-between; }
+.tC .termp span { font: 700 11px/1 "JetBrains Mono", monospace; color: #6f7d87; letter-spacing: .1em; }
+.tC .segdark { display: inline-flex; background: #101418; border: 1px solid #2a3239; border-radius: 8px; padding: 3px; gap: 2px; }
+.tC .segdark button { appearance: none; border: 0; background: transparent; color: #8d9aa3; font: 500 11.5px/1 "JetBrains Mono", monospace; padding: 6px 11px; border-radius: 6px; cursor: pointer; }
+.tC .segdark button.on { background: #ff8a4c; color: #1a1306; font-weight: 700; }
+.tC .log { background: #0d1114; border: 1px solid #232a30; border-radius: 10px; padding: 16px 18px; font: 400 12.5px/1.95 "JetBrains Mono", "Noto Sans SC", monospace !important; color: #c3ced6; min-width: 0; }
+.tC .log .c1 { color: #7f8d97; }
+.tC .log .cs { color: #ff8a4c; }
+.tC .log .cg { color: #7bdca4; }
+.tC .log .cw { color: #f2f5f7; }
+.tC .log .row { display: flex; gap: 10px; white-space: pre-wrap; word-break: break-all; }
+.tC .prog { display: inline-flex; gap: 2px; vertical-align: -2px; }
+.tC .prog i { width: 9px; height: 13px; background: #2a3239; display: inline-block; }
+.tC .prog i.f { background: #ff8a4c; }
+.tC .foot { margin-top: auto; padding-top: 16px; display: flex; gap: 18px; color: #6f7d87; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.tC .foot b { color: #a9b6bf; font-weight: 600; }
+
+/* =========================================================
+   模板 D — 侧栏工作台（列表式任务）
+   ========================================================= */
+.tD { background: #f5f7f8; color: #16252c; font-size: 13px; display: grid; grid-template-columns: 208px 1fr; }
+.tD .side { background: #0f2b30; color: #cfe2e3; padding: 20px 14px 16px; display: flex; flex-direction: column; min-height: 560px; }
+.tD .brand2 { display: flex; align-items: center; gap: 9px; padding: 0 8px 20px; }
+.tD .brand2 .m { width: 28px; height: 28px; border-radius: 8px; background: #19a39a; color: #06201f; display: grid; place-items: center; font: 700 14px/1 "Space Grotesk", sans-serif; }
+.tD .brand2 b { font-size: 15px; color: #f2fbfb; letter-spacing: .02em; }
+.tD nav { display: flex; flex-direction: column; gap: 3px; }
+.tD nav a { display: flex; align-items: center; gap: 10px; padding: 9px 11px; border-radius: 9px; color: #a9c6c7; font-size: 13px; text-decoration: none; }
+.tD nav a.on { background: #174249; color: #fff; font-weight: 700; }
+.tD nav svg { width: 16px; height: 16px; opacity: .9; }
+.tD .side .foot2 { margin-top: auto; padding: 10px 8px 0; font-size: 11.5px; color: #6f9295; line-height: 1.7; border-top: 1px solid #1b3c42; }
+.tD .main { padding: 22px 26px 0; display: flex; flex-direction: column; min-width: 0; }
+.tD .mhead { display: flex; align-items: center; justify-content: space-between; }
+.tD .mhead h2 { margin: 0; font-size: 19px; font-weight: 900; }
+.tD .mhead button { height: 34px; border: 0; border-radius: 9px; background: #0e7490; color: #fff; font-weight: 700; font-size: 12.5px; padding: 0 14px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.tD .drop2 { margin-top: 14px; border: 1.5px dashed #b7c9d0; border-radius: 14px; background: #fff; padding: 16px 18px; display: flex; align-items: center; gap: 14px; }
+.tD .drop2 svg { width: 28px; height: 28px; flex: none; }
+.tD .drop2 b { font-size: 13.5px; }
+.tD .drop2 p { margin: 2px 0 0; font-size: 12px; color: #6b7c86; }
+.tD .drop2 .bt { margin-left: auto; font-size: 12.5px; color: #0e7490; font-weight: 700; }
+.tD .sec { display: flex; align-items: baseline; gap: 10px; margin: 20px 2px 8px; font-size: 12px; color: #6b7c86; }
+.tD .sec b { color: #16252c; font-size: 13px; }
+.tD .task { display: flex; align-items: center; gap: 12px; background: #fff; border: 1px solid #e2e9ed; border-radius: 12px; padding: 11px 14px; margin-bottom: 8px; }
+.tD .task .ti { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; flex: none; background: #e6f3f5; }
+.tD .task .info { min-width: 0; flex: 1; }
+.tD .task .nm { font-weight: 700; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tD .task .meta { font-size: 12px; color: #70808a; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.tD .task .pct { font: 700 14px/1 "Space Grotesk", sans-serif; color: #0e7490; flex: none; }
+.tD .task .when { font-size: 11.5px; color: #8b99a2; flex: none; width: 52px; text-align: right; }
+.tD .task .more { color: #8b99a2; font-size: 16px; flex: none; letter-spacing: 1px; }
+.tD .task.run { border-color: #bfe0e6; background: #f3fafb; }
+.tD .task.run .pct { color: #0e7490; }
+.tD .task .mini { height: 5px; border-radius: 99px; background: #d9e7ea; overflow: hidden; margin-top: 7px; }
+.tD .task .mini i { display: block; height: 100%; width: 62%; background: #0e7490; border-radius: 99px; }
+.tD .statusbar { margin: 16px -26px 0; padding: 8px 18px; background: #e9eff2; border-top: 1px solid #d5dfe4; display: flex; gap: 16px; font-size: 11.5px; color: #586973; margin-top: auto; }
+.tD .statusbar b { color: #16252c; font-weight: 600; }
+.tD .statusbar .st { display: inline-flex; align-items: center; gap: 6px; }
+.tD .statusbar .st::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #19a39a; }
+.tD .statusbar .r { margin-left: auto; }
+
+/* =========================================================
+   模板 E — 双栏文件管理器
+   ========================================================= */
+.tE { background: #eef2f4; color: #19262e; font-size: 13px; }
+.tE .bar { display: flex; align-items: center; height: 36px; background: #14614a; color: #fff; padding-left: 12px; font-size: 12.5px; font-weight: 500; }
+.tE .logo { width: 19px; height: 19px; border-radius: 5px; background: rgba(255,255,255,.18); display: grid; place-items: center; font: 700 10px/1 "Space Grotesk", sans-serif; margin-right: 8px; }
+.tE .bar .wc i { opacity: .9; }
+.tE .pathbar { display: flex; align-items: center; gap: 8px; padding: 8px 14px; background: #f8fafb; border-bottom: 1px solid #dbe3e8; font-size: 12.5px; color: #5d6f7a; }
+.tE .pathbar b { color: #19262e; font-weight: 700; }
+.tE .pathbar .go { margin-left: auto; display: flex; gap: 6px; }
+.tE .pathbar .go span { border: 1px solid #cbd6dd; background: #fff; border-radius: 7px; padding: 4px 10px; font-size: 12px; color: #3b4c58; }
+.tE .panes { display: grid; grid-template-columns: 1fr 1fr; }
+.tE .pane { background: #fff; min-width: 0; }
+.tE .pane + .pane { border-left: 1px solid #dbe3e8; background: #fbfcfd; }
+.tE .ph { display: flex; align-items: center; gap: 8px; padding: 9px 14px; font-size: 12px; font-weight: 700; color: #2c3d48; background: #f4f7f9; border-bottom: 1px solid #e3e9ed; }
+.tE .ph span { font-weight: 500; color: #7b8b95; margin-left: auto; font-variant-numeric: tabular-nums; }
+.tE .frow { display: grid; grid-template-columns: 22px 24px 1fr 74px 78px; align-items: center; gap: 8px; padding: 7px 14px; border-bottom: 1px solid #f0f3f5; font-size: 12.5px; }
+.tE .frow .cb { width: 15px; height: 15px; border-radius: 4px; border: 1.5px solid #a9bac4; display: grid; place-items: center; }
+.tE .frow .cb.on { background: #14614a; border-color: #14614a; color: #fff; font-size: 10px; }
+.tE .frow .fi { width: 20px; height: 20px; border-radius: 5px; display: grid; place-items: center; font-size: 9.5px; font-weight: 700; color: #fff; }
+.tE .frow .fi.d { background: #d9952f; }
+.tE .frow .fi.x { background: #3e6fa8; }
+.tE .frow .fi.p { background: #b0543c; }
+.tE .frow .fi.z { background: #6b57c9; }
+.tE .frow .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tE .frow .sz { text-align: right; color: #6b7c86; font-variant-numeric: tabular-nums; }
+.tE .frow .st2 { text-align: right; font-size: 11.5px; color: #17724a; font-variant-numeric: tabular-nums; }
+.tE .frow .st2.raw { color: #9a6a1c; }
+.tE .pv { padding: 16px 18px; }
+.tE .pkg { display: flex; align-items: center; gap: 12px; }
+.tE .pkg .box { width: 40px; height: 40px; border-radius: 10px; background: #14614a; display: grid; place-items: center; flex: none; }
+.tE .pkg b { font-size: 15px; display: block; }
+.tE .pkg em { font-style: normal; font-size: 12px; color: #6b7c86; }
+.tE .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 16px; }
+.tE .stat { background: #fff; border: 1px solid #e3e9ed; border-radius: 10px; padding: 10px 12px; }
+.tE .stat span { font-size: 11.5px; color: #7b8b95; }
+.tE .stat b { display: block; font: 700 17px/1.3 "Space Grotesk", "Noto Sans SC", sans-serif; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.tE .stat b.g { color: #14614a; }
+.tE .segt { margin-top: 16px; }
+.tE .segt .cap { display: flex; justify-content: space-between; font-size: 11.5px; color: #7b8b95; margin-bottom: 6px; }
+.tE .sbar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; background: #e3e9ed; }
+.tE .sbar .sf { background: #14614a; width: 70%; }
+.tE .sbar .ss { background: #c79a55; width: 22%; }
+.tE .sbar .sh { background: #9fb1bc; width: 8%; }
+.tE .sleg { display: flex; gap: 14px; margin-top: 8px; font-size: 11.5px; color: #5d6f7a; }
+.tE .sleg i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
+.tE .plist { margin-top: 14px; border-top: 1px dashed #d6dfe5; padding-top: 8px; }
+.tE .plist .pit { display: flex; justify-content: space-between; font-size: 12px; padding: 5px 0; color: #3b4c58; }
+.tE .plist .pit span { color: #7b8b95; font-variant-numeric: tabular-nums; }
+.tE .plist .more { font-size: 11.5px; color: #14614a; font-weight: 600; margin-top: 2px; }
+.tE .bottom { display: flex; align-items: center; gap: 12px; padding: 10px 14px; background: #f8fafb; border-top: 1px solid #dbe3e8; font-size: 12px; color: #4a5b66; }
+.tE .bottom .fld { display: flex; align-items: center; gap: 6px; }
+.tE .bottom .fld label { font-size: 11.5px; color: #7b8b95; }
+.tE .bottom .dd { display: inline-flex; align-items: center; gap: 8px; border: 1px solid #cbd6dd; background: #fff; border-radius: 8px; padding: 6px 10px; font-size: 12.5px; font-weight: 600; color: #23333d; }
+.tE .bottom .dd i { font-style: normal; color: #8b9aa4; font-size: 10px; }
+.tE .bottom .grow { flex: 1; }
+.tE .bottom .go2 { height: 36px; padding: 0 18px; border: 0; border-radius: 9px; background: #14614a; color: #fff; font-weight: 700; font-size: 13px; cursor: pointer; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+</style>
+
+<div class="page">
+  <header class="top">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">F</div>
+      <div>
+        <h1>Fuck压缩 · 界面模板</h1>
+        <p>Windows 桌面端 GUI 候选 · 5 个风格 · 点下面的标签切换对比</p>
+      </div>
+    </div>
+    <div class="meta">示意稿，示例数据取自 v0.4.0 实测<br><b>12 MB 混合目录 → 4.49 MB · 省 60.7%</b></div>
+  </header>
+
+  <div class="tabs" role="tablist" aria-label="界面模板切换" id="tabs">
+    <button class="tab" role="tab" aria-selected="true" data-tpl="A"><span class="k">A</span>清爽卡片</button>
+    <button class="tab" role="tab" aria-selected="false" data-tpl="B"><span class="k">B</span>经典工具栏</button>
+    <button class="tab" role="tab" aria-selected="false" data-tpl="C"><span class="k">C</span>暗黑终端</button>
+    <button class="tab" role="tab" aria-selected="false" data-tpl="D"><span class="k">D</span>侧栏工作台</button>
+    <button class="tab" role="tab" aria-selected="false" data-tpl="E"><span class="k">E</span>双栏文件管理器</button>
+  </div>
+
+  <div class="desc" aria-live="polite">
+    <span class="name" id="dName"></span>
+    <span class="say" id="dSay"></span>
+    <span class="tag" id="dTag"></span>
+  </div>
+
+  <div class="stage">
+    <div class="holder" id="holder">
+
+      <!-- ================= A ================= -->
+      <section class="mock tA" data-tpl="A" hidden>
+        <div class="win">
+          <div class="bar"><span class="logo">F</span>Fuck压缩<span class="wc"><i>—</i><i>□</i><i>×</i></span></div>
+          <div class="wrap">
+            <div class="head">
+              <div>
+                <h2>把文件变小，就这么简单</h2>
+                <p>拖进来，点一下，其余的交给 Fuck压缩</p>
+              </div>
+              <span class="ver">v0.4.0</span>
+            </div>
+
+            <div class="drop">
+              <svg viewBox="0 0 48 48" fill="none" stroke="#0f766e" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 30v7a3 3 0 0 0 3 3h22a3 3 0 0 0 3-3v-7"/>
+                <path d="M24 8v22"/><path d="M15 17l9-9 9 9"/>
+              </svg>
+              <div class="dt">把文件或文件夹拖到这里</div>
+              <div class="ds">或者 <u>点这里选择</u> · 支持生成 .fuck / zip / tar.gz</div>
+              <div class="picked">
+                <span class="fi"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+                <b>项目素材</b>
+                <em>18 个文件 · 11.42 MB</em>
+                <u>更换</u>
+              </div>
+            </div>
+
+            <div class="opts">
+              <div class="opt">
+                <label>压缩格式</label>
+                <div class="seg" data-seg><button class="on">.fuck 原生</button><button>zip</button><button>tar.gz</button></div>
+              </div>
+              <div class="opt">
+                <label>压缩方式</label>
+                <div class="seg" data-seg><button class="on">最小体积 · 推荐</button><button>快一点</button><button>不压缩</button></div>
+              </div>
+            </div>
+
+            <div class="pass"><span class="sw" role="switch" aria-checked="false" tabindex="0"></span><span>设置密码<em>加密后连文件名都看不到</em></span></div>
+
+            <button class="go">开始压缩</button>
+
+            <div class="result">
+              <div>
+                <span class="ok">✓ 已完成 · 用时 28.6 秒</span>
+                <div class="big">60.7<span>%</span></div>
+                <div class="sub">体积减少 · 11.42 MB → 4.49 MB</div>
+              </div>
+              <div>
+                <div class="rrow"><span>格式</span><b>.fuck · 标准压缩（FCM）</b></div>
+                <div class="rrow"><span>对比 360压缩 .7z</span><b class="good">再小 5.0%</b></div>
+                <div class="rrow"><span>输出文件</span><b>项目素材.fuck</b></div>
+                <div class="btns"><button>打开所在文件夹</button><button class="ghost">查看详情</button></div>
+              </div>
+            </div>
+
+            <div class="recent">
+              <h4>最近压缩</h4>
+              <div class="ritem"><span class="nm">代码备份.fuck</span><span class="mt">3.01 MB → 437 KB · 省 85.5%</span></div>
+              <div class="ritem"><span class="nm">设计稿.zip</span><span class="mt">25.6 MB → 23.1 MB · 省 9.8%</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= B ================= -->
+      <section class="mock tB" data-tpl="B" hidden>
+        <div class="win">
+          <div class="bar"><span class="logo">F</span>Fuck压缩 — 项目素材.fuck<span class="wc"><i>—</i><i>□</i><i>×</i></span></div>
+          <div class="menu"><span>文件</span><span>压缩</span><span>查看</span><span>工具</span><span>帮助</span></div>
+          <div class="tools">
+            <div class="tool primary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>添加压缩</div>
+            <div class="tool"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>解压到…</div>
+            <div class="tool"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>查看</div>
+            <div class="sep"></div>
+            <div class="tool"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>删除</div>
+            <div class="tool"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 12h16M12 4v16"/></svg>对比其他压缩软件</div>
+            <div class="sep"></div>
+            <div class="tool"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 8v5l3 2"/><circle cx="12" cy="12" r="9"/></svg>测试</div>
+          </div>
+          <div class="path">位置：<b>此电脑 › 项目素材.fuck</b><span class="cnt">18 个文件 · 2 个文件夹</span></div>
+          <div class="tbl">
+            <div class="tr th"><span></span><span>名称</span><span class="r">原始大小</span><span class="r">压缩后</span><span class="r">节省</span><span>类型</span><span>修改时间</span></div>
+            <div class="tr"><span class="ic f">D</span><span class="nm">文档</span><span class="r dim">3.21 MB</span><span class="r dim">—</span><span class="r dim">—</span><span class="dim">文件夹</span><span class="dim">2026-12-18 10:22</span></div>
+            <div class="tr"><span class="ic f">D</span><span class="nm">素材</span><span class="r dim">6.08 MB</span><span class="r dim">—</span><span class="r dim">—</span><span class="dim">文件夹</span><span class="dim">2026-12-18 10:18</span></div>
+            <div class="tr sel"><span class="ic e">EX</span><span class="nm">安装包_x64.exe</span><span class="r">4.60 MB</span><span class="r">1.92 MB</span><span class="r good">58.3%</span><span>应用程序</span><span>2026-12-17 21:40</span></div>
+            <div class="tr"><span class="ic t">T</span><span class="nm">年度报告_终稿.pdf</span><span class="r">3.12 MB</span><span class="r">3.05 MB</span><span class="r good">2.2%</span><span>PDF 文档</span><span>2026-12-18 09:51</span></div>
+            <div class="tr"><span class="ic t">T</span><span class="nm">产品手册.docx</span><span class="r">1.84 MB</span><span class="r">612 KB</span><span class="r good">67.5%</span><span>Word 文档</span><span>2026-12-16 15:03</span></div>
+            <div class="tr"><span class="ic t">T</span><span class="nm">接口清单.md</span><span class="r">86.0 KB</span><span class="r">14.2 KB</span><span class="r good">83.5%</span><span>MD 文件</span><span>2026-12-18 08:12</span></div>
+            <div class="tr"><span class="ic z">Z</span><span class="nm">随机素材.bin</span><span class="r">500 KB</span><span class="r">500 KB</span><span class="r dim">原样保存</span><span>BIN 文件</span><span>2026-12-15 19:27</span></div>
+            <div class="tr"><span class="ic z">Z</span><span class="nm">已压缩数据.z</span><span class="r">1.00 MB</span><span class="r">1.00 MB</span><span class="r dim">原样保存</span><span>Z 文件</span><span>2026-12-15 19:27</span></div>
+            <div class="tr"><span class="ic e">EX</span><span class="nm">where.exe</span><span class="r">64.0 KB</span><span class="r">17.3 KB</span><span class="r good">73.0%</span><span>应用程序</span><span>2026-11-02 12:00</span></div>
+            <div class="tr"><span class="ic t">T</span><span class="nm">说明.txt</span><span class="r">2.4 KB</span><span class="r">0.9 KB</span><span class="r good">62.5%</span><span>TXT 文件</span><span>2026-12-18 10:05</span></div>
+          </div>
+          <div class="status">
+            <span class="pbar"><i></i></span>
+            <span><b>已完成</b> · 18 个文件 · 11.42 MB → <b>4.49 MB</b> · 省 <b>60.7%</b> · 标准（FCM）· 用时 28.6 s</span>
+            <span class="right">比 7-Zip 小 5.0% · 比 zip 小 18.9%</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= C ================= -->
+      <section class="mock tC" data-tpl="C" hidden>
+        <div class="win">
+          <div class="bar"><span class="logo">F</span>Fuck压缩 — 暗黑模式<span class="wc"><i>—</i><i>□</i><i>×</i></span></div>
+          <div class="body">
+            <div class="sum">
+              <div class="kicker">// compression report</div>
+              <div class="huge">60.7<small>%</small></div>
+              <div class="lbl">体积减少<br><b>11.42 MB</b> → <b>4.49 MB</b><br>18 个文件 · 用时 28.6 s</div>
+              <div class="chips">
+                <span class="chip hot">.fuck</span>
+                <span class="chip">FCM 10.4 MB → 3.14 MB</span>
+                <span class="chip">STORE 1.50 MB</span>
+                <span class="chip">比 7-Zip 小 5.0%</span>
+              </div>
+              <div class="acts">
+                <button>打开文件夹</button>
+                <button class="ghost">再压一次</button>
+              </div>
+            </div>
+            <div class="term">
+              <div class="termp">
+                <span>SESSION · 项目素材.fuck</span>
+                <div class="segdark" data-seg><button class="on">size</button><button>fast</button><button>lzc</button><button>store</button></div>
+              </div>
+              <div class="log">
+                <div class="row"><span class="c1">$</span><span class="cw">fuck c 项目素材 -o 项目素材.fuck</span></div>
+                <div class="row"><span class="c1">[探测]</span><span>18 个文件 · 11.42 MB · 识别 2 个不可压文件</span></div>
+                <div class="row"><span class="c1">[分段]</span><span><span class="cs">store</span> 1.50 MB · <span class="cs">fcm</span> 10.4 MB（BCJ × 6 个可执行文件）</span></div>
+                <div class="row"><span class="c1">[压缩]</span><span><span class="prog"><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i></i><i></i><i></i><i></i></span> 3.14 MB · 28.4 s</span></div>
+                <div class="row"><span class="cg">[完成]</span><span class="cw">4.49 MB · 节省 60.7% · 对比 360 .7z 小 5.0%</span></div>
+                <div class="row"><span class="c1">$</span><span class="c1">_</span></div>
+              </div>
+              <div class="foot"><span>引擎 <b>v0.4.0</b></span><span>codec <b>fcm / lzc / store</b></span><span>加密 <b>XChaCha20 + Argon2id</b></span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= D ================= -->
+      <section class="mock tD" data-tpl="D" hidden>
+        <div class="win" style="display:contents">
+          <div class="side">
+            <div class="brand2"><span class="m">F</span><b>Fuck压缩</b></div>
+            <nav>
+              <a class="on" href="#" onclick="return false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/></svg>压缩</a>
+              <a href="#" onclick="return false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 11l5 5 5-5M4 20h16"/></svg>解压</a>
+              <a href="#" onclick="return false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 8v5l3 2"/><circle cx="12" cy="12" r="9"/></svg>任务历史</a>
+              <a href="#" onclick="return false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1a7 7 0 0 0 2 1.2L10 21h4l.5-2.6a7 7 0 0 0 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z"/></svg>设置</a>
+            </nav>
+            <div class="foot2">v0.4.0 · 自研压缩引擎<br>FCM · LZC · BCJ</div>
+          </div>
+          <div class="main">
+            <div class="mhead">
+              <h2>压缩</h2>
+              <button>＋ 新建压缩任务</button>
+            </div>
+            <div class="drop2">
+              <svg viewBox="0 0 32 32" fill="none" stroke="#0e7490" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 20v5a3 3 0 0 0 3 3h14a3 3 0 0 0 3-3v-5"/><path d="M16 4v16"/><path d="M10 10l6-6 6 6"/></svg>
+              <div><b>拖入文件或文件夹</b><p>默认生成 .fuck（体积最小），也可以选 zip / tar.gz</p></div>
+              <span class="bt">选择文件…</span>
+            </div>
+
+            <div class="sec"><b>进行中</b><span>1 个任务</span></div>
+            <div class="task run">
+              <span class="ti"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#0e7490" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg></span>
+              <div class="info">
+                <div class="nm">设计稿打包.fuck</div>
+                <div class="meta">26 个文件 · 38.4 MB → 预计 11.2 MB · 正在压缩（FCM）… 62% · 还需约 11 秒</div>
+                <div class="mini"><i></i></div>
+              </div>
+              <span class="pct">62%</span>
+            </div>
+
+            <div class="sec"><b>最近完成</b><span>今天</span></div>
+            <div class="task">
+              <span class="ti"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#0e7490" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg></span>
+              <div class="info"><div class="nm">项目素材.fuck</div><div class="meta">18 个文件 · 11.42 MB → 4.49 MB · 用时 28.6 s · 比 360 .7z 小 5.0%</div></div>
+              <span class="pct">-60.7%</span>
+              <span class="when">刚刚</span>
+              <span class="more">⋯</span>
+            </div>
+            <div class="task">
+              <span class="ti"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#0e7490" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg></span>
+              <div class="info"><div class="nm">代码备份.fuck</div><div class="meta">312 个文件 · 3.01 MB → 437 KB · 已加密 · 用时 3.2 s</div></div>
+              <span class="pct">-85.5%</span>
+              <span class="when">10:24</span>
+              <span class="more">⋯</span>
+            </div>
+            <div class="task">
+              <span class="ti"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#0e7490" stroke-width="2.2" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg></span>
+              <div class="info"><div class="nm">设计稿.zip</div><div class="meta">9 个文件 · 25.6 MB → 23.1 MB · 用时 0.8 s</div></div>
+              <span class="pct">-9.8%</span>
+              <span class="when">昨天</span>
+              <span class="more">⋯</span>
+            </div>
+            <div class="statusbar">
+              <span class="st">就绪</span>
+              <span>默认：<b>.fuck · 标准（FCM）</b></span>
+              <span>版本 <b>0.4.0</b></span>
+              <span class="r">磁盘剩余 128 GB</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= E ================= -->
+      <section class="mock tE" data-tpl="E" hidden>
+        <div class="win">
+          <div class="bar"><span class="logo">F</span>Fuck压缩 — 新建压缩包<span class="wc"><i>—</i><i>□</i><i>×</i></span></div>
+          <div class="pathbar"><b>项目素材</b> › 选择要压缩的内容<span class="go"><span>← 返回</span><span>↑ 上一级</span></span></div>
+          <div class="panes">
+            <div class="pane">
+              <div class="ph">来源 <span>已选 9 项 · 11.42 MB</span></div>
+              <div class="frow"><span class="cb on">✓</span><span class="fi d">D</span><span class="nm">文档（6 个文件）</span><span class="sz">3.21 MB</span><span class="st2">→ ~0.7 MB</span></div>
+              <div class="frow"><span class="cb on">✓</span><span class="fi d">D</span><span class="nm">素材（9 个文件）</span><span class="sz">6.08 MB</span><span class="st2">→ ~1.1 MB</span></div>
+              <div class="frow"><span class="cb on">✓</span><span class="fi x">EX</span><span class="nm">安装包_x64.exe</span><span class="sz">4.60 MB</span><span class="st2">→ 1.92 MB</span></div>
+              <div class="frow"><span class="cb on">✓</span><span class="fi p">PDF</span><span class="nm">年度报告_终稿.pdf</span><span class="sz">3.12 MB</span><span class="st2 raw">原样保存</span></div>
+              <div class="frow"><span class="cb on">✓</span><span class="fi z">BIN</span><span class="nm">随机素材.bin</span><span class="sz">500 KB</span><span class="st2 raw">原样保存</span></div>
+              <div class="frow"><span class="cb on">✓</span><span class="fi z">Z</span><span class="nm">已压缩数据.z</span><span class="sz">1.00 MB</span><span class="st2 raw">原样保存</span></div>
+              <div class="frow"><span class="cb on">✓</span><span class="fi x">EX</span><span class="nm">where.exe</span><span class="sz">64.0 KB</span><span class="st2">→ 17.3 KB</span></div>
+              <div class="frow"><span class="cb on">✓</span><span class="fi p">MD</span><span class="nm">接口清单.md</span><span class="sz">86.0 KB</span><span class="st2">→ 14.2 KB</span></div>
+              <div class="frow"><span class="cb">　</span><span class="fi p">TXT</span><span class="nm">说明.txt</span><span class="sz">2.4 KB</span><span class="st2">→ 0.9 KB</span></div>
+            </div>
+            <div class="pane">
+              <div class="ph">压缩包预览 <span>项目素材.fuck</span></div>
+              <div class="pv">
+                <div class="pkg">
+                  <span class="box"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg></span>
+                  <div><b>项目素材.fuck</b><em>格式 version 3 · 3 个压缩段 · 索引已压缩</em></div>
+                </div>
+                <div class="stats">
+                  <div class="stat"><span>原始大小</span><b>11.42 MB</b></div>
+                  <div class="stat"><span>压缩后</span><b>4.49 MB</b></div>
+                  <div class="stat"><span>体积减少</span><b class="g">60.7%</b></div>
+                </div>
+                <div class="segt">
+                  <div class="cap"><span>分段构成（自动选择）</span><span>比 7-Zip 小 5.0%</span></div>
+                  <div class="sbar"><span class="sf"></span><span class="ss"></span><span class="sh"></span></div>
+                  <div class="sleg">
+                    <span><i style="background:#14614a"></i>FCM 压缩 3.14 MB</span>
+                    <span><i style="background:#c79a55"></i>原样保存 1.50 MB</span>
+                    <span><i style="background:#9fb1bc"></i>头部 1.4 KB</span>
+                  </div>
+                </div>
+                <div class="plist">
+                  <div class="pit"><span>📁 文档/</span><span>6 项</span></div>
+                  <div class="pit"><span>📁 素材/</span><span>9 项</span></div>
+                  <div class="pit"><span>安装包_x64.exe</span><span>4.60 MB → 1.92 MB</span></div>
+                  <div class="pit"><span>随机素材.bin</span><span>500 KB · 原样</span></div>
+                  <div class="more">还有 5 项…</div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="bottom">
+            <div class="fld"><label>格式</label><span class="dd">.fuck（体积最小） <i>▾</i></span></div>
+            <div class="fld"><label>压缩方式</label><span class="dd">标准 · 推荐 <i>▾</i></span></div>
+            <div class="fld"><label>密码</label><span class="sw" role="switch" aria-checked="false" tabindex="0"></span></div>
+            <div class="grow"></div>
+            <button class="go2">开始压缩 →</button>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+
+  <div class="legend" id="legend">
+    <div><b>怎么挑</b>看哪个顺眼就报字母；可以混合（比如 D 的侧栏 + A 的拖拽卡片）。</div>
+    <div><b>模板里的数字</b>都是 v0.4.0 真实实测数据转换来的示例，不是假占位。</div>
+    <div><b>下一步</b>定下风格后直接用它写 Rust GUI（eframe），不动功能逻辑。</div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var INFO = {
+    A: { name: "A · 清爽卡片", say: "极简浅色，一屏只做一件事：拖进来 → 选方式和格式 → 开始压缩 → 看到结果。", tag: "大众向 · 推荐给普通用户" },
+    B: { name: "B · 经典工具栏", say: "老牌压缩软件升级版：菜单 + 工具栏 + 详细文件表 + 底部状态栏，信息密度最高。", tag: "老用户熟悉 · 功能全" },
+    C: { name: "C · 暗黑终端", say: "深色底 + 橙色高亮，直接展示分段、codec、对比 7-Zip 这些硬核细节，极客味最足。", tag: "风格强烈 · 贴品牌" },
+    D: { name: "D · 侧栏工作台", say: "左侧导航 + 列表式任务流，压缩/解压/历史/设置一栏切换，像现代管理工具。", tag: "列表式 · 扩展方便" },
+    E: { name: "E · 双栏文件管理器", say: "左边勾选来源、右边实时预览压缩包和分段构成，所见即所得。", tag: "透明可控 · 专业感" }
+  };
+  var tabs = Array.prototype.slice.call(document.querySelectorAll("#tabs .tab"));
+  var mocks = Array.prototype.slice.call(document.querySelectorAll(".mock"));
+  var holder = document.getElementById("holder");
+  var dName = document.getElementById("dName");
+  var dSay = document.getElementById("dSay");
+  var dTag = document.getElementById("dTag");
+  var current = "A";
+
+  function fit() {
+    var mock = mocks.filter(function (m) { return m.getAttribute("data-tpl") === current; })[0];
+    if (!mock) return;
+    var w = holder.clientWidth;
+    var s = Math.min(1, w / 1040);
+    mock.style.transform = "scale(" + s + ")";
+    mock.style.width = "1040px";
+    holder.style.height = Math.ceil(mock.offsetHeight * s) + "px";
+  }
+
+  function show(k) {
+    current = k;
+    tabs.forEach(function (t) {
+      var on = t.getAttribute("data-tpl") === k;
+      t.setAttribute("aria-selected", on ? "true" : "false");
+      t.tabIndex = on ? 0 : -1;
+    });
+    mocks.forEach(function (m) {
+      m.hidden = m.getAttribute("data-tpl") !== k;
+    });
+    dName.textContent = INFO[k].name;
+    dSay.textContent = INFO[k].say;
+    dTag.textContent = INFO[k].tag;
+    try { localStorage.setItem("fuck-gui-tpl", k); } catch (e) {}
+    requestAnimationFrame(fit);
+  }
+
+  tabs.forEach(function (t, idx) {
+    t.addEventListener("click", function () { show(t.getAttribute("data-tpl")); });
+    t.addEventListener("keydown", function (e) {
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+      e.preventDefault();
+      var n = (idx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+      tabs[n].focus();
+      show(tabs[n].getAttribute("data-tpl"));
+    });
+  });
+
+  // 假交互：分段按钮、开关
+  document.querySelectorAll(".seg, .segdark").forEach(function (g) {
+    g.addEventListener("click", function (e) {
+      var b = e.target.closest("button");
+      if (!b) return;
+      Array.prototype.forEach.call(g.querySelectorAll("button"), function (x) { x.classList.toggle("on", x === b); });
+    });
+  });
+  document.querySelectorAll(".sw").forEach(function (sw) {
+    function flip() {
+      sw.classList.toggle("on");
+      sw.setAttribute("aria-checked", sw.classList.contains("on") ? "true" : "false");
+    }
+    sw.addEventListener("click", flip);
+    sw.addEventListener("keydown", function (e) { if (e.key === " " || e.key === "Enter") { e.preventDefault(); flip(); } });
+  });
+
+  window.addEventListener("resize", fit);
+  var saved = null;
+  try { saved = localStorage.getItem("fuck-gui-tpl"); } catch (e) {}
+  show(saved && INFO[saved] ? saved : "A");
+})();
+</script>

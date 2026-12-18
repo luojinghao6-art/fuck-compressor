@@ -1,4 +1,4 @@
-# Fuck压缩 (fuck) v0.4.0 — Windows 版
+# Fuck压缩 (fuck) v0.4.0 — Windows 版（CLI + GUI）
 
 Rust 自研压缩引擎 + `.fuck` 原生容器 + zip / tar / tar.gz 兼容读写。
 
@@ -104,3 +104,7 @@ python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 
 ## v0.3.0 第三轮 QA
 见 `docs/qa-report-round3-2026-12-18.md`（15 agent：BCJ 正确性、FCM 往返 464 组、fuzz 1917 次调用 0 异常、基准逐字节复现、二进制目录赢 360 .7z 4.5%）。
+
+## Windows GUI（`fuck-gui.exe`）
+模板 B「经典工具栏」实现：菜单 + 工具栏 + 文件表 + 状态栏；支持拖拽压缩、打开 .fuck/zip/tar/tar.gz、密码、解压、测试、压缩报告。详见 `docs/gui.md`，构建 `cargo +stable-x86_64-pc-windows-gnu build --release -p fuck-gui`，产物 `target/release/fuck-gui.exe`。
+设计稿：`design/gui-templates.html`（A–E 五套模板）。
