@@ -164,6 +164,7 @@ enum MenuAct {
     OpenFolder,
     OpenDefault,
     OpenAs,
+    GoUp,
     Clear,
     About,
     Quit,
@@ -186,6 +187,7 @@ struct FuckApp {
     last_title: String,
     last_done_dir: Option<PathBuf>,
     last_opened: Option<String>,
+    cwd: Vec<String>,
     // automation/test driver (enabled when env FUCK_GUI_CTL is set)
     auto_dir: Option<PathBuf>,
     auto_off: u64,
@@ -215,6 +217,7 @@ impl FuckApp {
             last_title: String::new(),
             last_done_dir: None,
             last_opened: None,
+            cwd: Vec::new(),
             auto_dir: std::env::var_os("FUCK_GUI_CTL").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
             auto_off: 0,
             shot_req: None,
@@ -494,6 +497,7 @@ impl FuckApp {
                     self.status = view_status(&v);
                     self.archive = Some(v);
                     self.selected = None;
+                    self.cwd.clear();
                     self.pv_show = false;
                     self.pending_open = None;
                     self.reset_preview();
@@ -537,6 +541,7 @@ impl FuckApp {
                     self.last_done_dir = v.path.parent().map(|p| p.to_path_buf());
                     self.archive = Some(v);
                     self.selected = None;
+                    self.cwd.clear();
                     self.pv_show = false;
                     self.reset_preview();
                 }
@@ -808,6 +813,9 @@ impl eframe::App for FuckApp {
                     if toolbar_btn(ui, TIcon::Search, "打开", false, !busy) {
                         act = Some(MenuAct::OpenArchive);
                     }
+                    if toolbar_btn(ui, TIcon::Up, "上一级", false, has_arc && !self.cwd.is_empty()) {
+                        act = Some(MenuAct::GoUp);
+                    }
                     toolbar_sep(ui);
                     if toolbar_btn(ui, TIcon::Trash, "清空", false, has_arc) {
                         act = Some(MenuAct::Clear);
@@ -825,33 +833,87 @@ impl eframe::App for FuckApp {
                 });
             });
 
-        // ---------------- path bar ----------------
+        // ---------------- path bar (folder-style breadcrumb) ----------------
+        let mut nav_to: Option<usize> = None;
         egui::TopBottomPanel::top("pathbar")
-            .frame(egui::Frame::new().fill(C_PANEL))
+            .frame(
+                egui::Frame::new()
+                    .fill(C_PANEL)
+                    .inner_margin(egui::Margin::symmetric(14, 4))
+                    .stroke(Stroke::new(1.0_f32, C_LINE)),
+            )
             .show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
-                let p = ui.painter();
-                p.line_segment(
-                    [Pos2::new(rect.left(), rect.bottom()), Pos2::new(rect.right(), rect.bottom())],
-                    Stroke::new(1.0_f32, C_LINE),
-                );
-                p.text(Pos2::new(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, "位置：", font(12.5), C_MUTED);
-                let pill_text = match &self.archive {
-                    Some(a) => format!("此电脑 › {}", a.file_name()),
-                    None => "此电脑".to_string(),
-                };
-                let galley = ui.fonts(|f| f.layout_no_wrap(pill_text.clone(), font(12.5), C_PILL_FG));
-                let pw = galley.size().x + 20.0;
-                let pr = Rect::from_min_size(Pos2::new(rect.left() + 56.0, rect.center().y - 10.0), Vec2::new(pw, 20.0));
-                p.rect_filled(pr, CornerRadius::same(5), C_PILL_BG);
-                p.rect_stroke(pr, CornerRadius::same(5), Stroke::new(1.0_f32, C_PILL_LINE), StrokeKind::Inside);
-                p.text(pr.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, pill_text, font(12.5), C_PILL_FG);
-                let right = match &self.archive {
-                    Some(a) => format!("{} 个文件 · {} 个文件夹", a.files, a.dirs),
-                    None => String::new(),
-                };
-                p.text(Pos2::new(rect.right() - 14.0, rect.center().y), Align2::RIGHT_CENTER, right, font(12.0), C_MUTED);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(egui::RichText::new("位置：").size(12.5).color(C_MUTED));
+                    match &self.archive {
+                        Some(a) => {
+                            egui::Frame::new()
+                                .fill(C_PILL_BG)
+                                .stroke(Stroke::new(1.0_f32, C_PILL_LINE))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("此电脑 › {}", a.file_name()))
+                                                    .size(12.5)
+                                                    .color(C_PILL_FG),
+                                            )
+                                            .sense(Sense::click()),
+                                        )
+                                        .clicked()
+                                    {
+                                        nav_to = Some(0);
+                                    }
+                                });
+                            for (d, seg) in self.cwd.iter().enumerate() {
+                                ui.label(egui::RichText::new("›").size(12.5).color(C_MUTED));
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(seg).size(12.5).color(C_PILL_FG),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("回到这一层")
+                                    .clicked()
+                                {
+                                    nav_to = Some(d + 1);
+                                }
+                            }
+                        }
+                        None => {
+                            egui::Frame::new()
+                                .fill(C_PILL_BG)
+                                .stroke(Stroke::new(1.0_f32, C_PILL_LINE))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new("此电脑").size(12.5).color(C_PILL_FG));
+                                });
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(a) = &self.archive {
+                            ui.label(
+                                egui::RichText::new(format!("{} 个文件 · {} 个文件夹", a.files, a.dirs))
+                                    .size(12.0)
+                                    .color(C_MUTED),
+                            );
+                        }
+                    });
+                });
             });
+        if let Some(n) = nav_to {
+            if n != self.cwd.len() {
+                self.cwd.truncate(n);
+                self.selected = None;
+                self.reset_preview();
+                self.pv_show = false;
+            }
+        }
 
         // ---------------- status bar ----------------
         let mut open_dir_clicked = false;
@@ -916,14 +978,35 @@ impl eframe::App for FuckApp {
             });
         let _ = open_dir_clicked;
 
+        // ---------------- keyboard navigation (folder style) ----------------
+        if matches!(self.modal, Modal::None) && self.archive.is_some() && !ctx.wants_keyboard_input() {
+            let (back, alt_left, enter) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Backspace),
+                    i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::Enter),
+                )
+            });
+            if back || alt_left {
+                self.go_up();
+            }
+            if enter {
+                self.activate_selected(ctx);
+            }
+        }
+
         // ---------------- central ----------------
+        let view_rows = match &self.archive {
+            Some(a) => build_view_rows(a, &self.cwd),
+            None => Vec::new(),
+        };
+        let prev_sel_before = self.selected;
         let mut open_req: Option<usize> = None;
         let mut pv_act = PreviewAct::default();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(C_PANEL))
             .show(ctx, |ui| {
                 if let Some(a) = &self.archive {
-                    let prev_sel = self.selected;
                     let total = ui.available_size();
                     let show_pv = self.pv_show;
                     let pv_w = if show_pv { 340.0_f32.min((total.x * 0.42).max(260.0)) } else { 0.0 };
@@ -935,7 +1018,7 @@ impl eframe::App for FuckApp {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_width(table_w);
-                                draw_table(ui, a, &mut self.selected, &mut open_req);
+                                draw_table(ui, a, &view_rows, &mut self.selected, &mut open_req);
                             },
                         );
                         if show_pv {
@@ -957,26 +1040,30 @@ impl eframe::App for FuckApp {
                             draw_preview(&mut child, a, self.selected, &self.preview_state, &mut pv_act);
                         }
                     });
-                    if open_req.is_none() && self.selected != prev_sel {
-                        self.on_selection_changed(ctx);
-                    }
                 } else {
                     draw_empty_state(ui, &mut act);
                 }
             });
-        if let Some(i) = open_req {
-            let is_file = self
-                .archive
-                .as_ref()
-                .and_then(|a| a.rows.get(i))
-                .map(|r| !r.is_dir)
-                .unwrap_or(false);
-            self.selected = Some(i);
-            self.on_selection_changed(ctx);
-            if is_file {
-                self.open_entry_with_system(ctx, i, LaunchKind::Default);
+        if let Some(vi) = open_req {
+            if let Some(vr) = view_rows.get(vi).cloned() {
+                if vr.is_up {
+                    self.go_up();
+                } else if vr.is_dir {
+                    self.cwd.push(vr.name.clone());
+                    self.selected = None;
+                    self.reset_preview();
+                    self.pv_show = false;
+                    self.status = format!("当前目录：/{}", self.cwd.join("/"));
+                } else if let Some(i) = vr.idx {
+                    self.selected = Some(i);
+                    self.on_selection_changed(ctx);
+                    self.open_entry_with_system(ctx, i, LaunchKind::Default);
+                }
             }
-        } else if pv_act.open_default || pv_act.open_as {
+        } else if self.selected != prev_sel_before {
+            self.on_selection_changed(ctx);
+        }
+        if pv_act.open_default || pv_act.open_as {
             if let Some(i) = self.selected {
                 let kind = if pv_act.open_default { LaunchKind::Default } else { LaunchKind::OpenAs };
                 self.open_entry_with_system(ctx, i, kind);
@@ -1090,10 +1177,12 @@ impl eframe::App for FuckApp {
                         self.open_entry_with_system(ctx, i, LaunchKind::OpenAs);
                     }
                 }
+                MenuAct::GoUp => self.go_up(),
                 MenuAct::Clear => {
                     self.archive = None;
                     self.archive_pw = None;
                     self.selected = None;
+                    self.cwd.clear();
                     self.pv_show = false;
                     self.reset_preview();
                     self.status = "就绪 · 拖入文件或文件夹开始压缩，或用「文件 → 打开压缩包」".to_string();
@@ -1158,10 +1247,12 @@ impl FuckApp {
             PreviewState::TooBig(n) => format!("toobig({})", n),
             PreviewState::Error(e) => format!("error({})", e.replace('\n', " ")),
         };
+        let cwd = if self.cwd.is_empty() { "/".to_string() } else { self.cwd.join("/") };
         format!(
-            "STATE archive={} rows={} selected={:?} modal={} preview={} running={} opened={} status={}",
+            "STATE archive={} rows={} cwd={} selected={:?} modal={} preview={} running={} opened={} status={}",
             archive,
             rows,
+            cwd,
             self.selected,
             modal,
             preview,
@@ -1379,6 +1470,45 @@ impl FuckApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w, h)));
                 }
             }
+            "cd" => {
+                let rel = parts.get(1).copied().unwrap_or("").trim_matches('/');
+                let new_cwd: Vec<String> = if rel.is_empty() {
+                    Vec::new()
+                } else {
+                    rel.split('/').filter(|c| !c.is_empty() && *c != ".").map(|c| c.to_string()).collect()
+                };
+                let exists = new_cwd.is_empty()
+                    || self
+                        .archive
+                        .as_ref()
+                        .map(|a| {
+                            a.rows.iter().any(|r| {
+                                let comps = split_path(&r.name, r.is_dir);
+                                comps.len() > new_cwd.len()
+                                    && comps[..new_cwd.len()].iter().zip(new_cwd.iter()).all(|(a, b)| a == b)
+                            })
+                        })
+                        .unwrap_or(false);
+                if exists {
+                    self.cwd = new_cwd;
+                    self.selected = None;
+                    self.reset_preview();
+                    self.pv_show = false;
+                    self.status = format!("当前目录：/{}", self.cwd.join("/"));
+                } else {
+                    auto_log(dir, "ERR no such directory in archive");
+                }
+            }
+            "up" => {
+                if self.cwd.pop().is_some() {
+                    self.selected = None;
+                    self.reset_preview();
+                    self.pv_show = false;
+                    self.status = format!("当前目录：/{}", self.cwd.join("/"));
+                } else {
+                    auto_log(dir, "ERR already at archive root");
+                }
+            }
             "open-default" | "open-as" => {
                 let idx = parts
                     .get(1)
@@ -1415,6 +1545,9 @@ impl FuckApp {
             "screenshot" if parts.len() >= 2 => {
                 self.shot_req = Some(parts[1].to_string());
             }
+            "enter" => {
+                self.activate_selected(ctx);
+            }
             "state" => {}
             "quit" => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1422,6 +1555,34 @@ impl FuckApp {
             other => {
                 auto_log(dir, &format!("ERR unknown command: {}", other));
             }
+        }
+    }
+
+    fn go_up(&mut self) {
+        if self.cwd.pop().is_some() {
+            self.selected = None;
+            self.reset_preview();
+            self.pv_show = false;
+            self.status = format!("当前目录：/{}", self.cwd.join("/"));
+        }
+    }
+
+    /// Enter key: enter the selected folder, or open the selected file with the default app.
+    fn activate_selected(&mut self, ctx: &egui::Context) {
+        let Some(a) = self.archive.clone() else { return };
+        let Some(i) = self.selected else { return };
+        let Some(r) = a.rows.get(i) else { return };
+        if r.is_dir {
+            let comps: Vec<String> = split_path(&r.name, true).into_iter().map(|x| x.to_string()).collect();
+            if comps.len() == self.cwd.len() + 1 && comps[..self.cwd.len()] == self.cwd[..] {
+                self.cwd.push(comps[self.cwd.len()].clone());
+                self.selected = None;
+                self.reset_preview();
+                self.pv_show = false;
+                self.status = format!("当前目录：/{}", self.cwd.join("/"));
+            }
+        } else {
+            self.open_entry_with_system(ctx, i, LaunchKind::Default);
         }
     }
 
@@ -2296,6 +2457,7 @@ enum TIcon {
     Report,
     Check,
     Eye,
+    Up,
 }
 
 fn toolbar_btn(ui: &mut egui::Ui, icon: TIcon, label: &str, primary: bool, enabled: bool) -> bool {
@@ -2376,6 +2538,11 @@ fn paint_ticon(p: &egui::Painter, c: Pos2, ic: TIcon, col: Color32) {
         }
         TIcon::Check => {
             p.add(egui::Shape::line(vec![o(-5.4, 0.2), o(-1.6, 4.0), o(5.6, -4.0)], s));
+        }
+        TIcon::Up => {
+            p.line_segment([o(0.0, -5.5), o(0.0, 6.0)], s);
+            p.add(egui::Shape::line(vec![o(-4.2, -1.6), o(0.0, -5.8), o(4.2, -1.6)], s));
+            p.line_segment([o(-5.5, 6.2), o(5.5, 6.2)], s);
         }
         TIcon::Eye => {
             p.rect_stroke(
@@ -2520,7 +2687,132 @@ fn fmt_mtime(unix: u64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, dd, rem / 3600, (rem % 3600) / 60)
 }
 
-fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>, open_request: &mut Option<usize>) {
+#[derive(Clone)]
+struct ViewRow {
+    idx: Option<usize>,
+    name: String,
+    is_dir: bool,
+    is_up: bool,
+    size: u64,
+    mtime: u64,
+    comp: Option<u64>,
+}
+
+fn split_path(p: &str, _is_dir: bool) -> Vec<&str> {
+    p.trim_end_matches('/')
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect()
+}
+
+/// Direct children of `cwd` (folders first, then files, alphabetical) + a ".." entry when not at root.
+/// Folders that only exist implicitly via file paths (e.g. zip without dir entries) are synthesized.
+fn build_view_rows(a: &ArchiveView, cwd: &[String]) -> Vec<ViewRow> {
+    let depth = cwd.len();
+    let mut dirs: std::collections::BTreeMap<String, ViewRow> = std::collections::BTreeMap::new();
+    let mut files: Vec<ViewRow> = Vec::new();
+    for (i, r) in a.rows.iter().enumerate() {
+        let comps = split_path(&r.name, r.is_dir);
+        if comps.len() <= depth || comps[..depth].iter().zip(cwd.iter()).any(|(x, y)| x != y) {
+            continue;
+        }
+        if comps.len() == depth + 1 {
+            if r.is_dir {
+                dirs.insert(
+                    comps[depth].to_string(),
+                    ViewRow {
+                        idx: Some(i),
+                        name: comps[depth].to_string(),
+                        is_dir: true,
+                        is_up: false,
+                        size: 0,
+                        mtime: r.mtime,
+                        comp: None,
+                    },
+                );
+            } else {
+                files.push(ViewRow {
+                    idx: Some(i),
+                    name: comps[depth].to_string(),
+                    is_dir: false,
+                    is_up: false,
+                    size: r.size,
+                    mtime: r.mtime,
+                    comp: r.comp,
+                });
+            }
+        } else {
+            dirs.entry(comps[depth].to_string()).or_insert_with(|| ViewRow {
+                idx: None,
+                name: comps[depth].to_string(),
+                is_dir: true,
+                is_up: false,
+                size: 0,
+                mtime: 0,
+                comp: None,
+            });
+        }
+    }
+    // prefer explicit folder entries (they carry idx/mtime) if they appeared late
+    for (i, r) in a.rows.iter().enumerate() {
+        if !r.is_dir {
+            continue;
+        }
+        let comps = split_path(&r.name, true);
+        if comps.len() == depth + 1
+            && comps[..depth].iter().zip(cwd.iter()).all(|(x, y)| x == y)
+        {
+            if let Some(d) = dirs.get_mut(comps[depth]) {
+                d.idx = Some(i);
+                d.mtime = r.mtime;
+            }
+        }
+    }
+    files.sort_by(|x, y| x.name.cmp(&y.name));
+    let mut out = Vec::new();
+    if depth > 0 {
+        out.push(ViewRow {
+            idx: None,
+            name: "..（上一级）".to_string(),
+            is_dir: true,
+            is_up: true,
+            size: 0,
+            mtime: 0,
+            comp: None,
+        });
+    }
+    out.extend(dirs.into_values());
+    out.extend(files);
+    out
+}
+
+fn row_kind_view(r: &ViewRow) -> (&'static str, Color32) {
+    if r.is_up {
+        return ("↑", ICON_FOLDER);
+    }
+    if r.is_dir {
+        return ("D", ICON_FOLDER);
+    }
+    let ext = Path::new(&r.name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let base = r.name.to_lowercase();
+    if base == "hosts" || base == "services" {
+        return ("T", ICON_TEXT);
+    }
+    if is_exe_ext(&ext) {
+        ("EX", ICON_EXE)
+    } else if is_text_ext(&ext) {
+        ("T", ICON_TEXT)
+    } else if is_zip_ext(&ext) {
+        ("Z", ICON_ZIP)
+    } else {
+        ("?", Color32::from_rgb(0x8a, 0x99, 0xa6))
+    }
+}
+
+fn draw_table(ui: &mut egui::Ui, _a: &ArchiveView, view: &[ViewRow], selected: &mut Option<usize>, open_request: &mut Option<usize>) {
     let w = ui.available_width();
     let narrow = w < 900.0;
     let c_icon = 26.0;
@@ -2529,10 +2821,9 @@ fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>, 
     let c_save = 80.0;
     let c_type = if narrow { 0.0 } else { 96.0 };
     let c_time = if narrow { 0.0 } else { 132.0 };
-    let xl = 14.0; // inner left margin
+    let xl = 14.0;
     let inner_w = w - 2.0 * xl;
     let c_name = (inner_w - c_icon - c_raw - c_comp - c_save - c_type - c_time).max(140.0);
-    // column x positions relative to inner left
     let x_icon = xl;
     let x_name = xl + c_icon;
     let name_w = (c_name - 8.0).max(20.0);
@@ -2567,12 +2858,12 @@ fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>, 
 
     let mut new_sel: Option<usize> = None;
     egui::ScrollArea::vertical()
-        .id_salt("file_table")
+        .id_salt(("file_table", view.len()))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for (i, r) in a.rows.iter().enumerate() {
+            for (vi, r) in view.iter().enumerate() {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
-                let is_sel = *selected == Some(i);
+                let is_sel = r.idx.is_some() && *selected == r.idx;
                 let bg = if is_sel {
                     C_SEL
                 } else if resp.hovered() {
@@ -2588,13 +2879,12 @@ fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>, 
                 );
                 let y = rect.center().y;
                 let l = rect.left();
-                // icon
-                let (code, col) = row_kind(r);
+                let (code, col) = row_kind_view(r);
                 let ir = Rect::from_min_size(Pos2::new(l + x_icon, y - 9.0), Vec2::new(18.0, 18.0));
                 p.rect_filled(ir, CornerRadius::same(4), col);
                 p.text(ir.center(), Align2::CENTER_CENTER, code, font(if code.len() > 1 { 7.5 } else { 9.5 }), Color32::WHITE);
-                // name with ellipsis
-                let name_txt = fit_text(ui, &r.name, name_w);
+                let full_name = if r.is_dir && !r.is_up { format!("{}/", r.name) } else { r.name.clone() };
+                let name_txt = fit_text(ui, &full_name, name_w);
                 let p = ui.painter();
                 p.text(Pos2::new(l + x_name, y), Align2::LEFT_CENTER, name_txt, font(12.5), C_FG);
                 if r.is_dir {
@@ -2602,7 +2892,7 @@ fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>, 
                     p.text(Pos2::new(l + x_comp_r, y), Align2::RIGHT_CENTER, "—", font(12.0), C_DIM);
                     p.text(Pos2::new(l + x_save_r, y), Align2::RIGHT_CENTER, "—", font(12.0), C_DIM);
                     if !narrow {
-                        p.text(Pos2::new(l + x_type_l, y), Align2::LEFT_CENTER, "文件夹", font(12.0), C_DIM);
+                        p.text(Pos2::new(l + x_type_l, y), Align2::LEFT_CENTER, if r.is_up { "返回上级" } else { "文件夹" }, font(12.0), C_DIM);
                         let mt = fmt_mtime(r.mtime);
                         p.text(Pos2::new(l + x_time_l, y), Align2::LEFT_CENTER, mt, font(12.0), C_DIM);
                     }
@@ -2637,10 +2927,18 @@ fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>, 
                     }
                 }
                 if resp.double_clicked() {
-                    *open_request = Some(i);
+                    *open_request = Some(vi);
                 } else if resp.clicked() {
-                    new_sel = Some(i);
+                    if let Some(idx) = r.idx {
+                        new_sel = Some(idx);
+                    }
                 }
+            }
+            if view.is_empty() {
+                ui.add_space(28.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("这个文件夹是空的").size(12.5).color(C_DIM));
+                });
             }
             ui.add_space(6.0);
         });
@@ -2692,7 +2990,6 @@ fn looks_like_text(bytes: &[u8]) -> bool {
 fn decode_text(bytes: &[u8], truncated: bool) -> (String, &'static str) {
     let mut slice = bytes;
     if truncated && std::str::from_utf8(slice).is_err() {
-        // the cut may land in the middle of a multi-byte sequence: trim up to 3 bytes
         for k in 1..=3usize {
             if slice.len() > k && std::str::from_utf8(&slice[..slice.len() - k]).is_ok() {
                 slice = &slice[..slice.len() - k];
