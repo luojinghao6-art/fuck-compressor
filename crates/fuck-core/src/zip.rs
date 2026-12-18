@@ -78,6 +78,18 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 
 pub fn create_zip(out_path: &Path, entries: &[Entry], level: u32) -> Result<(), String> {
+    create_zip_cb(out_path, entries, level, &mut |_, _| {})
+}
+
+pub fn create_zip_cb(
+    out_path: &Path,
+    entries: &[Entry],
+    level: u32,
+    cb: &mut dyn FnMut(u64, u64),
+) -> Result<(), String> {
+    let total: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.data.len() as u64).sum();
+    let mut done: u64 = 0;
+    cb(0, total);
     let mut out: Vec<u8> = Vec::new();
     let mut central: Vec<u8> = Vec::new();
     let mut count: u32 = 0;
@@ -145,6 +157,10 @@ pub fn create_zip(out_path: &Path, entries: &[Entry], level: u32) -> Result<(), 
         count += 1;
         if count > 65535 {
             return Err("zip: too many entries for v1 (no zip64)".into());
+        }
+        if !e.is_dir {
+            done += e.data.len() as u64;
+            cb(done, total);
         }
     }
     let cd_off = out.len() as u32;
@@ -236,7 +252,7 @@ fn unicode_path_extra(extra: &[u8], raw_name: &[u8]) -> Option<String> {
     None
 }
 
-fn parse_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
+pub fn parse_zip_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
     if data.len() < 22 {
         return Err("zip: file too small".into());
     }
@@ -323,7 +339,7 @@ fn parse_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
 
 pub fn zip_list(path: &Path) -> Result<Vec<ZipItem>, String> {
     let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    parse_central(&data)
+    parse_zip_central(&data)
 }
 
 struct ZipData {
@@ -333,12 +349,17 @@ struct ZipData {
 
 fn zip_open(path: &Path) -> Result<ZipData, String> {
     let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    let items = parse_central(&data)?;
+    let items = parse_zip_central(&data)?;
     Ok(ZipData { items, data })
 }
 
 impl ZipData {
     fn entry_bytes(&self, it: &ZipItem) -> Result<Vec<u8>, String> {
+        entry_bytes_in(&self.data, it)
+    }
+}
+
+fn entry_bytes_in(data: &[u8], it: &ZipItem) -> Result<Vec<u8>, String> {
         if it.flags & 1 != 0 {
             return Err(format!(
                 "zip: entry {} is encrypted (unsupported in v1)",
@@ -346,16 +367,16 @@ impl ZipData {
             ));
         }
         let off = it.local_offset as usize;
-        if off + 30 > self.data.len() || rd_u32(&self.data, off)? != 0x04034b50 {
+        if off + 30 > data.len() || rd_u32(&data, off)? != 0x04034b50 {
             return Err(format!("zip: bad local header for {}", it.name));
         }
-        let nlen = rd_u16(&self.data, off + 26)? as usize;
-        let elen = rd_u16(&self.data, off + 28)? as usize;
+        let nlen = rd_u16(&data, off + 26)? as usize;
+        let elen = rd_u16(&data, off + 28)? as usize;
         let lname_end = off + 30 + nlen;
-        if lname_end > self.data.len() {
+        if lname_end > data.len() {
             return Err(format!("zip: truncated local header name for {}", it.name));
         }
-        if &self.data[off + 30..lname_end] != it.raw_name.as_slice() {
+        if &data[off + 30..lname_end] != it.raw_name.as_slice() {
             return Err(format!(
                 "zip: local header name does not match central directory for {}",
                 it.name
@@ -365,10 +386,10 @@ impl ZipData {
         let end = start
             .checked_add(it.comp_size as usize)
             .ok_or_else(|| "zip: entry range overflow".to_string())?;
-        if end > self.data.len() {
+        if end > data.len() {
             return Err(format!("zip: entry {} truncated", it.name));
         }
-        let raw = &self.data[start..end];
+        let raw = &data[start..end];
         let out = match it.method {
             0 => {
                 if raw.len() as u64 != it.size {
@@ -394,7 +415,18 @@ impl ZipData {
             return Err(format!("zip: crc mismatch for {}", it.name));
         }
         Ok(out)
+}
+
+/// Read one entry from already-loaded zip bytes + central directory list.
+pub fn zip_entry_from(data: &[u8], items: &[ZipItem], name: &str) -> Result<Vec<u8>, String> {
+    let it = items
+        .iter()
+        .find(|i| i.name == name)
+        .ok_or_else(|| format!("zip: entry not found: {}", name))?;
+    if it.is_dir {
+        return Err("entry is a directory".into());
     }
+    entry_bytes_in(data, it)
 }
 
 pub fn zip_extract(path: &Path, outdir: &Path) -> Result<usize, String> {

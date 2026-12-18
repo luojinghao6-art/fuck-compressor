@@ -121,6 +121,19 @@ pub fn compress(
     strategy: Strategy,
     level: Option<u32>,
 ) -> Result<CompressSummary, String> {
+    compress_cb(inputs, out, format, password, strategy, level, &mut |_, _| {})
+}
+
+/// Like [`compress`], reporting progress via `cb(done_raw_bytes, total_raw_bytes)`.
+pub fn compress_cb(
+    inputs: &[PathBuf],
+    out: &Path,
+    format: Option<Format>,
+    password: Option<&str>,
+    strategy: Strategy,
+    level: Option<u32>,
+    cb: &mut dyn FnMut(u64, u64),
+) -> Result<CompressSummary, String> {
     let t0 = Instant::now();
     let fmt = format
         .or_else(|| Format::from_path(out))
@@ -149,12 +162,12 @@ pub fn compress(
                 level,
                 chunk_size: 1 << 20,
             };
-            let res = format::write_fuck(out, &mut entries, &opts, &stream)?;
+            let res = format::write_fuck_cb(out, &mut entries, &opts, &stream, cb)?;
             codec_name = Some(format::codec_name(res.info.payload_codec));
             encrypted = res.info.encrypted;
         }
         Format::Zip => {
-            zip::create_zip(out, &entries, level.unwrap_or(9))?;
+            zip::create_zip_cb(out, &entries, level.unwrap_or(9), cb)?;
         }
         Format::Tar => {
             let bytes = tar::tar_create_bytes(&entries)?;
@@ -166,6 +179,7 @@ pub fn compress(
             fs::write(out, &gz).map_err(|e| format!("cannot write {}: {}", out.display(), e))?;
         }
     }
+    cb(raw_bytes, raw_bytes);
     let out_bytes = fs::metadata(out).map(|m| m.len()).unwrap_or(0);
     Ok(CompressSummary {
         format: fmt,
@@ -297,6 +311,57 @@ pub fn read_entry(archive_path: &Path, entry_path: &str, password: Option<&str>)
             let data = fs::read(archive_path).map_err(|e| format!("cannot read {}: {}", archive_path.display(), e))?;
             let tb = gzip::gzip_decompress(&data)?;
             tar::tar_read_entry_bytes(&tb, entry_path)
+        }
+    }
+}
+
+enum ReaderInner {
+    Fuck { entries: Vec<archive::Entry>, solid: Vec<u8> },
+    Zip { data: Vec<u8>, items: Vec<zip::ZipItem> },
+    Tar { data: Vec<u8> },
+}
+
+/// An opened archive whose decoded contents are cached in memory, so reading several entries
+/// (e.g. for preview) is instant instead of decompressing the whole archive each time.
+pub struct ArchiveReader {
+    inner: ReaderInner,
+}
+
+impl ArchiveReader {
+    pub fn open(path: &Path, password: Option<&str>) -> Result<ArchiveReader, String> {
+        let head = read_head(path, 512)?;
+        let fmt = detect_format(&head)?;
+        if password.is_some() && fmt != Format::Fuck {
+            return Err(format!("密码只支持 .fuck 格式（{} 格式不支持加密）", fmt.label()));
+        }
+        let inner = match fmt {
+            Format::Fuck => {
+                let (entries, solid) = format::read_all_fuck(path, password)?;
+                ReaderInner::Fuck { entries, solid }
+            }
+            Format::Zip => {
+                let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+                let items = zip::parse_zip_central(&data)?;
+                ReaderInner::Zip { data, items }
+            }
+            Format::Tar => {
+                let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+                ReaderInner::Tar { data }
+            }
+            Format::TarGz => {
+                let raw = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+                let data = gzip::gzip_decompress(&raw)?;
+                ReaderInner::Tar { data }
+            }
+        };
+        Ok(ArchiveReader { inner })
+    }
+
+    pub fn read_entry(&self, name: &str) -> Result<Vec<u8>, String> {
+        match &self.inner {
+            ReaderInner::Fuck { entries, solid } => format::entry_from_solid(entries, solid, name),
+            ReaderInner::Zip { data, items } => zip::zip_entry_from(data, items, name),
+            ReaderInner::Tar { data } => tar::tar_read_entry_bytes(data, name),
         }
     }
 }

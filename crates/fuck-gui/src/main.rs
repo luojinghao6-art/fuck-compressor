@@ -81,10 +81,12 @@ impl ArchiveView {
 
 enum TaskOut {
     Preview(Result<(u64, usize, u64, Vec<u8>), (u64, usize, String)>),
+    Reader(u64, Result<Arc<fuck_core::ArchiveReader>, String>),
     Listed(Result<ArchiveView, String>),
     Compressed(Result<(ArchiveView, String, Option<String>), String>),
     Extracted(Result<(String, PathBuf), String>),
     Opened(Result<(String, String), String>),
+    Progress(u64, u64),
     Tested(Result<String, String>),
 }
 
@@ -188,6 +190,11 @@ struct FuckApp {
     last_done_dir: Option<PathBuf>,
     last_opened: Option<String>,
     cwd: Vec<String>,
+    archive_gen: u64,
+    reader: Option<Arc<fuck_core::ArchiveReader>>,
+    reader_loading: bool,
+    reader_failed: bool,
+    progress: (u64, u64),
     // automation/test driver (enabled when env FUCK_GUI_CTL is set)
     auto_dir: Option<PathBuf>,
     auto_off: u64,
@@ -218,6 +225,11 @@ impl FuckApp {
             last_done_dir: None,
             last_opened: None,
             cwd: Vec::new(),
+            archive_gen: 0,
+            reader: None,
+            reader_loading: false,
+            reader_failed: false,
+            progress: (0, 0),
             auto_dir: std::env::var_os("FUCK_GUI_CTL").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
             auto_off: 0,
             shot_req: None,
@@ -259,6 +271,7 @@ impl FuckApp {
             }
         }
         self.active += 1;
+        self.progress = (0, 0);
         self.started = Instant::now();
         self.status = format!("正在打开 {} …", file_name_of(&path));
         let tx = self.tx.clone();
@@ -294,6 +307,7 @@ impl FuckApp {
 
     fn spawn_extract(&mut self, ctx: &egui::Context, archive: PathBuf, dest: PathBuf, pw: Option<String>) {
         self.active += 1;
+        self.progress = (0, 0);
         self.started = Instant::now();
         self.status = format!("正在解压 {} …", file_name_of(&archive));
         let tx = self.tx.clone();
@@ -363,6 +377,7 @@ impl FuckApp {
 
     fn spawn_test(&mut self, ctx: &egui::Context, archive: PathBuf, pw: Option<String>) {
         self.active += 1;
+        self.progress = (0, 0);
         self.started = Instant::now();
         self.status = format!("正在测试 {} …", file_name_of(&archive));
         let tx = self.tx.clone();
@@ -418,6 +433,7 @@ impl FuckApp {
 
     fn start_compress(&mut self, ctx: &egui::Context, d: CompressDialog) {
         self.active += 1;
+        self.progress = (0, 0);
         self.started = Instant::now();
         let fmt = match d.fmt_idx {
             0 => Format::Fuck,
@@ -443,8 +459,18 @@ impl FuckApp {
         let ctx2 = ctx.clone();
         let inputs = d.inputs.clone();
         std::thread::spawn(move || {
+            let mut last_sent: u64 = 0;
+            let tx_cb = tx.clone();
+            let ctx_cb = ctx2.clone();
+            let mut cb = move |done: u64, total: u64| {
+                if done >= last_sent.saturating_add(64 << 10) || (total > 0 && done >= total) {
+                    last_sent = done;
+                    let _ = tx_cb.send(TaskOut::Progress(done, total));
+                    ctx_cb.request_repaint();
+                }
+            };
             let res = (|| -> Result<(ArchiveView, String, Option<String>), String> {
-                let sum = fuck_core::compress(&inputs, &out, Some(fmt), pw.as_deref(), strat, None)?;
+                let sum = fuck_core::compress_cb(&inputs, &out, Some(fmt), pw.as_deref(), strat, None, &mut cb)?;
                 let view = build_view(&out, pw.as_deref())?;
                 let saved = if sum.raw_bytes > 0 {
                     (1.0 - sum.out_bytes as f64 / sum.raw_bytes as f64) * 100.0
@@ -467,6 +493,26 @@ impl FuckApp {
         });
     }
 
+    /// Start decoding the whole archive into a cached in-memory reader (for instant previews).
+    fn spawn_reader(&mut self, ctx: &egui::Context) {
+        if self.reader_loading {
+            return;
+        }
+        let Some(a) = &self.archive else { return };
+        let path = a.path.clone();
+        let pw = self.archive_pw.clone();
+        let gen = self.archive_gen;
+        self.reader_loading = true;
+        self.reader_failed = false;
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = fuck_core::ArchiveReader::open(&path, pw.as_deref()).map(Arc::new);
+            let _ = tx.send(TaskOut::Reader(gen, res));
+            ctx2.request_repaint();
+        });
+    }
+
     fn reset_preview(&mut self) {
         self.preview_gen = self.preview_gen.wrapping_add(1);
         self.preview_state = PreviewState::Empty;
@@ -474,10 +520,33 @@ impl FuckApp {
 
     fn poll_tasks(&mut self, ctx: &egui::Context) {
         while let Ok(out) = self.rx.try_recv() {
-            if !matches!(out, TaskOut::Preview(_)) {
+            if !matches!(out, TaskOut::Preview(_) | TaskOut::Reader(..) | TaskOut::Progress(..)) {
                 self.active = self.active.saturating_sub(1);
+                if self.active == 0 {
+                    self.progress = (0, 0);
+                }
             }
             match out {
+                TaskOut::Progress(d, t) => {
+                    self.progress = (d, t);
+                }
+                TaskOut::Reader(gen, res) => {
+                    if gen == self.archive_gen {
+                        self.reader_loading = false;
+                        match res {
+                            Ok(rd) => {
+                                self.reader = Some(rd);
+                                self.reader_failed = false;
+                            }
+                            Err(_) => {
+                                self.reader_failed = true;
+                            }
+                        }
+                        if self.selected.is_some() {
+                            self.on_selection_changed(ctx);
+                        }
+                    }
+                }
                 TaskOut::Preview(Ok((gen, row, real_size, bytes))) => {
                     if gen == self.preview_gen && self.selected == Some(row) {
                         let name = self
@@ -500,7 +569,11 @@ impl FuckApp {
                     self.cwd.clear();
                     self.pv_show = false;
                     self.pending_open = None;
+                    self.archive_gen = self.archive_gen.wrapping_add(1);
+                    self.reader = None;
+                    self.reader_loading = false;
                     self.reset_preview();
+                    self.spawn_reader(ctx);
                 }
                 TaskOut::Listed(Err(e)) => {
                     let l = e.to_lowercase();
@@ -543,7 +616,11 @@ impl FuckApp {
                     self.selected = None;
                     self.cwd.clear();
                     self.pv_show = false;
+                    self.archive_gen = self.archive_gen.wrapping_add(1);
+                    self.reader = None;
+                    self.reader_loading = false;
                     self.reset_preview();
+                    self.spawn_reader(ctx);
                 }
                 TaskOut::Compressed(Err(e)) => {
                     let msg = friendly_error(&e);
@@ -931,7 +1008,14 @@ impl eframe::App for FuckApp {
                     let p = ui.painter();
                     let bar = Rect::from_min_size(Pos2::new(r.left(), r.center().y - 4.0), Vec2::new(170.0, 8.0));
                     p.rect_filled(bar, CornerRadius::same(4), Color32::from_rgb(0xd8, 0xe0, 0xe7));
-                    if busy {
+                    let (pdone, ptotal) = self.progress;
+                    if busy && ptotal > 0 {
+                        let frac = (pdone as f32 / ptotal as f32).clamp(0.0, 1.0);
+                        let w = (bar.width() * frac).max(0.0);
+                        if w > 0.5 {
+                            p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(w, bar.height())), CornerRadius::same(4), C_BLUE);
+                        }
+                    } else if busy {
                         let t = self.started.elapsed().as_secs_f32();
                         let phase = (t * 0.6).fract();
                         let seg_w = 56.0_f32;
@@ -946,7 +1030,23 @@ impl eframe::App for FuckApp {
                     }
                     let secs = self.started.elapsed().as_secs_f32();
                     let text = if busy {
-                        format!("{}  {:.1} 秒", self.status, secs)
+                        if ptotal > 0 {
+                            let pct = (pdone as f64 / ptotal as f64 * 100.0).clamp(0.0, 100.0);
+                            let speed = if secs > 0.05 { pdone as f64 / secs as f64 } else { 0.0 };
+                            let eta = if speed > 1.0 { ptotal.saturating_sub(pdone) as f64 / speed } else { 0.0 };
+                            let st = self.status.trim_end_matches('…').trim();
+                            format!(
+                                "{} · {:.0}% · {} / {} · 已用 {:.1} 秒 · 约剩 {:.0} 秒",
+                                st,
+                                pct,
+                                human(pdone),
+                                human(ptotal),
+                                secs,
+                                eta
+                            )
+                        } else {
+                            format!("{}  {:.1} 秒", self.status, secs)
+                        }
                     } else {
                         self.status.clone()
                     };
@@ -1184,6 +1284,10 @@ impl eframe::App for FuckApp {
                     self.selected = None;
                     self.cwd.clear();
                     self.pv_show = false;
+                    self.archive_gen = self.archive_gen.wrapping_add(1);
+                    self.reader = None;
+                    self.reader_loading = false;
+                    self.reader_failed = false;
                     self.reset_preview();
                     self.status = "就绪 · 拖入文件或文件夹开始压缩，或用「文件 → 打开压缩包」".to_string();
                 }
@@ -1249,7 +1353,7 @@ impl FuckApp {
         };
         let cwd = if self.cwd.is_empty() { "/".to_string() } else { self.cwd.join("/") };
         format!(
-            "STATE archive={} rows={} cwd={} selected={:?} modal={} preview={} running={} opened={} status={}",
+            "STATE archive={} rows={} cwd={} selected={:?} modal={} preview={} running={} progress={}/{} opened={} status={}",
             archive,
             rows,
             cwd,
@@ -1257,6 +1361,8 @@ impl FuckApp {
             modal,
             preview,
             self.busy(),
+            self.progress.0,
+            self.progress.1,
             self.last_opened.clone().unwrap_or_else(|| "-".into()),
             self.status.replace('\n', " ")
         )
@@ -1462,6 +1568,10 @@ impl FuckApp {
                 self.archive = None;
                 self.archive_pw = None;
                 self.selected = None;
+                self.archive_gen = self.archive_gen.wrapping_add(1);
+                self.reader = None;
+                self.reader_loading = false;
+                self.reader_failed = false;
                 self.reset_preview();
                 self.status = "就绪 · 拖入文件或文件夹开始压缩，或用「文件 → 打开压缩包」".to_string();
             }
@@ -1708,6 +1818,25 @@ impl FuckApp {
             self.preview_state = PreviewState::TooBig(row.size);
             return;
         }
+        // fast path: archive is already decoded in memory -> instant preview
+        if let Some(rd) = self.reader.clone() {
+            match rd.read_entry(&row.name) {
+                Ok(bytes) => {
+                    let real = bytes.len() as u64;
+                    self.preview_state = make_preview(ctx, &row.name, real, bytes);
+                }
+                Err(e) => {
+                    self.preview_state = PreviewState::Error(friendly_error(&e));
+                }
+            }
+            return;
+        }
+        // not decoded yet: kick off the background decode (once) and wait for it
+        if !self.reader_failed {
+            self.spawn_reader(ctx);
+            self.preview_state = PreviewState::Loading;
+            return;
+        }
         self.preview_state = PreviewState::Loading;
         let path = a.path.clone();
         let name = row.name.clone();
@@ -1868,6 +1997,7 @@ impl FuckApp {
                     } else {
                         match &d.action {
                             Pending::List(path) => {
+                                self.archive_pw = Some(pw.clone());
                                 self.begin_open(ctx, path.clone(), Some(pw));
                             }
                             Pending::Extract { archive, dest } => {
@@ -3176,7 +3306,11 @@ fn draw_preview(ui: &mut egui::Ui, a: &ArchiveView, sel: Option<usize>, state: &
         PreviewState::Loading => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(egui::RichText::new("正在加载预览…").size(12.0).color(C_MUTED));
+                ui.label(
+                    egui::RichText::new("正在解压读取压缩包（首次打开会慢一次，之后切换文件秒开）…")
+                        .size(12.0)
+                        .color(C_MUTED),
+                );
             });
         }
         PreviewState::Dir { children } => {

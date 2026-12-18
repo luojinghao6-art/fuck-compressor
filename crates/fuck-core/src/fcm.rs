@@ -688,6 +688,11 @@ impl Predictor {
 }
 
 pub fn compress(data: &[u8]) -> Vec<u8> {
+    compress_cb(data, &mut |_| {})
+}
+
+/// Like [`compress`], reporting progress (input bytes processed) through `cb`.
+pub fn compress_cb(data: &[u8], cb: &mut dyn FnMut(usize)) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + data.len() / 3 + 64);
     out.extend_from_slice(&(data.len() as u64).to_le_bytes());
     if data.is_empty() {
@@ -697,7 +702,10 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
     let mut pred = Predictor::new();
     pred.buf.reserve(data.len());
     pred.byte_start();
-    for &byte in data {
+    for (idx, &byte) in data.iter().enumerate() {
+        if idx & 0x7fff == 0 {
+            cb(idx);
+        }
         let mut c0: u32 = 1;
         for bitpos in 0..8u32 {
             let bit = ((byte >> (7 - bitpos)) & 1) as u32;
@@ -707,6 +715,7 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
             c0 = (c0 << 1) | bit;
         }
     }
+    cb(data.len());
     let coded = enc.finish();
     out.extend_from_slice(&coded);
     out

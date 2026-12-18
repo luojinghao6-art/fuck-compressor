@@ -580,28 +580,45 @@ fn compress_segment(
     raw_class: bool,
     strategy: Strategy,
     level_override: Option<u32>,
+    cb: &mut dyn FnMut(usize),
 ) -> (u8, Vec<u8>) {
     if data.is_empty() || raw_class || strategy == Strategy::Store {
+        cb(data.len());
         return (CODEC_STORE, data.to_vec());
     }
     match strategy {
-        Strategy::Store => (CODEC_STORE, data.to_vec()),
+        Strategy::Store => {
+            cb(data.len());
+            (CODEC_STORE, data.to_vec())
+        }
         Strategy::Size => {
             if looks_incompressible(data) {
+                cb(data.len());
                 return (CODEC_STORE, data.to_vec());
             }
-            // FCM first (its tables are dropped when compress() returns), then LZC-9.
-            // size strategy ignores -l; FCM skipped above 1 GiB (its decompression budget cap).
+            // FCM first (its tables are dropped when compress() returns), then a cheap LZC-1 probe
+            // decides whether running the slow LZC-9 candidate is worthwhile (only when it is close
+            // to FCM, e.g. highly repetitive data where LZC may win).
             let _ = level_override;
             let fc = if (data.len() as u64) <= (1u64 << 30) {
-                Some(fcm::compress(data))
+                Some(fcm::compress_cb(data, &mut |p| cb(p)))
             } else {
                 None
             };
-            let lz = lzc::compress(data, 9);
-            let best = match fc {
-                Some(fc) if fc.len() <= lz.len() => (CODEC_FCM, fc),
-                _ => (CODEC_LZC, lz),
+            let lz1 = lzc::compress(data, 1);
+            let lz9 = match &fc {
+                Some(fc) if (lz1.len() as f64) <= (fc.len() as f64) * 1.08 => {
+                    Some(lzc::compress_cb(data, 9, &mut |p| cb(p)))
+                }
+                None => Some(lzc::compress_cb(data, 9, &mut |p| cb(p))),
+                _ => None,
+            };
+            cb(data.len());
+            let best = match (fc, lz9) {
+                (Some(fc), Some(lz)) if lz.len() < fc.len() => (CODEC_LZC, lz),
+                (Some(fc), _) => (CODEC_FCM, fc),
+                (None, Some(lz)) => (CODEC_LZC, lz),
+                (None, None) => (CODEC_STORE, data.to_vec()),
             };
             if best.1.len() < data.len() {
                 best
@@ -611,6 +628,7 @@ fn compress_segment(
         }
         Strategy::Fast | Strategy::Lzc => {
             if looks_incompressible(data) {
+                cb(data.len());
                 return (CODEC_STORE, data.to_vec());
             }
             let level = level_override
@@ -619,7 +637,8 @@ fn compress_segment(
                     _ => 9,
                 })
                 .clamp(1, 9);
-            let c = lzc::compress(data, level);
+            let c = lzc::compress_cb(data, level, &mut |p| cb(p));
+            cb(data.len());
             if c.len() < data.len() {
                 (CODEC_LZC, c)
             } else {
@@ -636,21 +655,30 @@ fn compress_segmented(
     solid: &[u8],
     strategy: Strategy,
     level_override: Option<u32>,
+    cb: &mut dyn FnMut(u64, u64),
 ) -> Vec<u8> {
     let segs = build_segments(entries, solid, strategy);
+    let total = solid.len() as u64;
     let mut table: Vec<u8> = Vec::with_capacity(4 + segs.len() * 17);
     let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(segs.len());
     table.extend_from_slice(&(segs.len() as u32).to_le_bytes());
+    let mut base: u64 = 0;
+    cb(0, total);
     for seg in &segs {
         let data = &solid[seg.start..seg.end];
-        let (codec, comp) = compress_segment(data, seg.raw, strategy, level_override);
+        let seg_len = data.len() as u64;
+        let (codec, comp) = compress_segment(data, seg.raw, strategy, level_override, &mut |p| {
+            cb(base.saturating_add((p as u64).min(seg_len)), total)
+        });
         table.push(codec);
         table.extend_from_slice(&(data.len() as u64).to_le_bytes());
         table.extend_from_slice(&(comp.len() as u64).to_le_bytes());
         blobs.push(comp);
+        base += seg_len;
+        cb(base.min(total), total);
     }
-    let total: usize = table.len() + blobs.iter().map(|b| b.len()).sum::<usize>();
-    let mut out = Vec::with_capacity(total);
+    let total_len: usize = table.len() + blobs.iter().map(|b| b.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&table);
     for b in blobs {
         out.extend_from_slice(&b);
@@ -753,13 +781,24 @@ pub fn write_fuck(
     opts: &FuckOptions,
     solid_stream: &[u8],
 ) -> Result<WriteResult, String> {
+    write_fuck_cb(out_path, entries, opts, solid_stream, &mut |_, _| {})
+}
+
+/// Like [`write_fuck`], reporting progress (raw bytes processed / total raw bytes).
+pub fn write_fuck_cb(
+    out_path: &Path,
+    entries: &mut [Entry],
+    opts: &FuckOptions,
+    solid_stream: &[u8],
+    cb: &mut dyn FnMut(u64, u64),
+) -> Result<WriteResult, String> {
     if let Some(pwd) = &opts.password {
         if pwd.is_empty() {
             return Err("empty password is not allowed".into());
         }
     }
     let payload_codec = CODEC_MIXED;
-    let payload_comp = compress_segmented(entries, solid_stream, opts.strategy, opts.level);
+    let payload_comp = compress_segmented(entries, solid_stream, opts.strategy, opts.level, cb);
     let index_raw = encode_index(entries);
     let idx_lzc = lzc::compress(&index_raw, 9);
     let (index_codec, index_comp) = if idx_lzc.len() < index_raw.len() {
@@ -1025,9 +1064,21 @@ impl Parsed {
 
 /// Read a single file's original bytes from a .fuck archive (inverse filter applied, CRC32+SHA-256 verified).
 pub fn read_entry_fuck(path: &Path, entry_path: &str, password: Option<&str>) -> Result<Vec<u8>, String> {
+    let (entries, solid) = read_all_fuck(path, password)?;
+    entry_from_solid(&entries, &solid, entry_path)
+}
+
+/// Decode the whole archive into (index entries, uncompressed solid stream). Used by [`ArchiveReader`].
+pub fn read_all_fuck(path: &Path, password: Option<&str>) -> Result<(Vec<Entry>, Vec<u8>), String> {
     let p = parse_and_unlock(path, password)?;
     let idx_raw = p.decode_index_blob()?;
     let entries = decode_index(&idx_raw)?;
+    let solid = p.decode_solid()?;
+    Ok((entries, solid))
+}
+
+/// Read one entry out of an already-decoded index + solid stream (inverse filter applied, CRC/SHA verified).
+pub fn entry_from_solid(entries: &[Entry], solid: &[u8], entry_path: &str) -> Result<Vec<u8>, String> {
     let e = entries
         .iter()
         .find(|e| e.path == entry_path)
@@ -1035,7 +1086,6 @@ pub fn read_entry_fuck(path: &Path, entry_path: &str, password: Option<&str>) ->
     if e.is_dir {
         return Err("entry is a directory".into());
     }
-    let solid = p.decode_solid()?;
     let start = usize::try_from(e.stream_offset).map_err(|_| "fuck: entry offset too large".to_string())?;
     let size = usize::try_from(e.size).map_err(|_| "fuck: entry size too large".to_string())?;
     let end = start

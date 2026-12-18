@@ -68,3 +68,7 @@ Add-Content ctl\cmd.txt 'screenshot|shot1.png'
 | `enter` | 等价按 Enter：选中文件夹则进入，选中文件则用默认程序打开（自动模式下只提取） |
 
 STATE 增加 `cwd=<相对路径或 />`（当前所在目录）。
+
+## 性能相关补充
+- `STATE` 增加 `progress=<已处理原始字节>/<总原始字节>`（压缩任务进行中会递增；空闲/完成后为 0/0）。
+- 打开压缩包后会在后台预热 `ArchiveReader`（解码整包进内存），预热完成前 `select` 会显示 `preview=loading`，完成后同一操作立即返回 `text(...)`；自动化测试可在 `open` 后等待若干秒再连续 `select` 验证切换速度。

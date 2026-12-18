@@ -135,6 +135,11 @@ fn match_len_at(data: &[u8], pos: usize, dist: usize) -> usize {
 }
 
 pub fn compress(data: &[u8], level: u32) -> Vec<u8> {
+    compress_cb(data, level, &mut |_| {})
+}
+
+/// Like [`compress`], reporting progress (input bytes processed) through `cb`.
+pub fn compress_cb(data: &[u8], level: u32, cb: &mut dyn FnMut(usize)) -> Vec<u8> {
     let level = level.clamp(1, 9) as usize;
     let depth = DEPTH_BY_LEVEL[level];
     let nice = NICE_BY_LEVEL[level];
@@ -151,6 +156,9 @@ pub fn compress(data: &[u8], level: u32) -> Vec<u8> {
     let mut lazy_done_for = usize::MAX; // indicates pos was already inserted during lookahead
 
     while pos < n {
+        if pos & 0x7fff == 0 {
+            cb(pos);
+        }
         // Make sure all positions < pos are in the hash chains, except self.
         if lazy_done_for == pos {
             // pos was inserted by lookahead
@@ -235,6 +243,7 @@ pub fn compress(data: &[u8], level: u32) -> Vec<u8> {
             prev_type = 0;
         }
     }
+    cb(n);
     let coded = rc.finish();
     out.extend_from_slice(&coded);
     out
