@@ -78,6 +78,7 @@ impl ArchiveView {
 }
 
 enum TaskOut {
+    Preview(Result<(u64, usize, u64, Vec<u8>), (u64, usize, String)>),
     Listed(Result<ArchiveView, String>),
     Compressed(Result<(ArchiveView, String), String>),
     Extracted(Result<String, String>),
@@ -106,6 +107,31 @@ enum Pending {
     List(PathBuf),
     Extract { archive: PathBuf, dest: PathBuf },
     Test(PathBuf),
+}
+
+enum PreviewState {
+    Empty,
+    Loading,
+    Text {
+        text: String,
+        enc: &'static str,
+        truncated: bool,
+    },
+    Hex {
+        text: String,
+        shown: usize,
+        total: usize,
+    },
+    Image {
+        tex: Option<egui::TextureHandle>,
+        w: usize,
+        h: usize,
+    },
+    Dir {
+        children: usize,
+    },
+    TooBig(u64),
+    Error(String),
 }
 
 enum Modal {
@@ -142,6 +168,9 @@ struct FuckApp {
     rx: Receiver<TaskOut>,
     started: Instant,
     modal: Modal,
+    preview_row: Option<usize>,
+    preview_gen: u64,
+    preview_state: PreviewState,
 }
 
 impl FuckApp {
@@ -159,6 +188,9 @@ impl FuckApp {
             rx,
             started: Instant::now(),
             modal: Modal::None,
+            preview_row: None,
+            preview_gen: 0,
+            preview_state: PreviewState::Empty,
         };
         if let Some(arg) = std::env::args_os().nth(1) {
             let p = PathBuf::from(arg);
@@ -354,14 +386,38 @@ impl FuckApp {
         });
     }
 
-    fn poll_tasks(&mut self) {
+    fn reset_preview(&mut self) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.preview_row = None;
+        self.preview_state = PreviewState::Empty;
+    }
+
+    fn poll_tasks(&mut self, ctx: &egui::Context) {
         while let Ok(out) = self.rx.try_recv() {
-            self.running = false;
+            if !matches!(out, TaskOut::Preview(_)) {
+                self.running = false;
+            }
             match out {
+                TaskOut::Preview(Ok((gen, row, real_size, bytes))) => {
+                    if gen == self.preview_gen && self.selected == Some(row) {
+                        let name = self
+                            .archive
+                            .as_ref()
+                            .and_then(|a| a.rows.get(row).map(|r| r.name.clone()))
+                            .unwrap_or_default();
+                        self.preview_state = make_preview(ctx, &name, real_size, bytes);
+                    }
+                }
+                TaskOut::Preview(Err((gen, row, e))) => {
+                    if gen == self.preview_gen && self.selected == Some(row) {
+                        self.preview_state = PreviewState::Error(e);
+                    }
+                }
                 TaskOut::Listed(Ok(v)) => {
                     self.status = view_status(&v);
                     self.archive = Some(v);
                     self.selected = None;
+                    self.reset_preview();
                 }
                 TaskOut::Listed(Err(e)) => {
                     if e.contains("password required") || e.contains("wrong password") {
@@ -386,6 +442,7 @@ impl FuckApp {
                     self.archive_pw = None;
                     self.archive = Some(v);
                     self.selected = None;
+                    self.reset_preview();
                 }
                 TaskOut::Compressed(Err(e)) => {
                     self.status = format!("压缩失败：{}", e);
@@ -417,7 +474,7 @@ impl FuckApp {
 
 impl eframe::App for FuckApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_tasks();
+        self.poll_tasks(ctx);
 
         // drag & drop
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -657,7 +714,40 @@ impl eframe::App for FuckApp {
             .frame(egui::Frame::new().fill(C_PANEL))
             .show(ctx, |ui| {
                 if let Some(a) = &self.archive {
-                    draw_table(ui, a, &mut self.selected);
+                    let prev_sel = self.selected;
+                    let total = ui.available_size();
+                    let pv_w = 340.0_f32.min((total.x * 0.42).max(260.0));
+                    let table_w = (total.x - pv_w).max(300.0);
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(table_w, total.y),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(table_w);
+                                draw_table(ui, a, &mut self.selected);
+                            },
+                        );
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(pv_w, total.y), Sense::hover());
+                        let p = ui.painter().clone();
+                        p.line_segment(
+                            [rect.left_top(), rect.left_bottom()],
+                            Stroke::new(1.0_f32, C_LINE),
+                        );
+                        let inner = Rect::from_min_max(
+                            Pos2::new(rect.left() + 12.0, rect.top() + 10.0),
+                            Pos2::new(rect.right() - 12.0, rect.bottom() - 8.0),
+                        );
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(inner)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        draw_preview(&mut child, a, self.selected, &self.preview_state);
+                    });
+                    if self.selected != prev_sel {
+                        self.on_selection_changed(ctx);
+                    }
                 } else {
                     draw_empty_state(ui, &mut act);
                 }
@@ -732,6 +822,7 @@ impl eframe::App for FuckApp {
                     self.archive = None;
                     self.archive_pw = None;
                     self.selected = None;
+                    self.reset_preview();
                     self.status = "就绪 · 拖入文件或文件夹开始压缩，或用「文件 → 打开压缩包」".to_string();
                 }
                 MenuAct::About => {
@@ -755,6 +846,60 @@ impl eframe::App for FuckApp {
 }
 
 impl FuckApp {
+    fn on_selection_changed(&mut self, ctx: &egui::Context) {
+        let Some(a) = &self.archive else {
+            self.reset_preview();
+            return;
+        };
+        let Some(i) = self.selected else {
+            self.reset_preview();
+            return;
+        };
+        let Some(row) = a.rows.get(i) else {
+            self.reset_preview();
+            return;
+        };
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let gen = self.preview_gen;
+        self.preview_row = Some(i);
+        if row.is_dir {
+            let prefix = if row.name.ends_with('/') {
+                row.name.clone()
+            } else {
+                format!("{}/", row.name)
+            };
+            let children = a
+                .rows
+                .iter()
+                .filter(|r| r.name.starts_with(&prefix) && r.name.len() > prefix.len())
+                .count();
+            self.preview_state = PreviewState::Dir { children };
+            return;
+        }
+        if row.size > 48 * 1024 * 1024 {
+            self.preview_state = PreviewState::TooBig(row.size);
+            return;
+        }
+        self.preview_state = PreviewState::Loading;
+        let path = a.path.clone();
+        let name = row.name.clone();
+        let pw = self.archive_pw.clone();
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = fuck_core::read_entry(&path, &name, pw.as_deref());
+            let msg = match res {
+                Ok(bytes) => {
+                    let real = bytes.len() as u64;
+                    TaskOut::Preview(Ok((gen, i, real, bytes)))
+                }
+                Err(e) => TaskOut::Preview(Err((gen, i, e))),
+            };
+            let _ = tx.send(msg);
+            ctx2.request_repaint();
+        });
+    }
+
     fn draw_modals(&mut self, ctx: &egui::Context) {
         let modal = std::mem::replace(&mut self.modal, Modal::None);
         match modal {
@@ -1383,13 +1528,14 @@ fn draw_empty_state(ui: &mut egui::Ui, act: &mut Option<MenuAct>) {
 fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>) {
     let w = ui.available_width();
     // columns
+    let narrow = w < 860.0;
     let c_icon = 26.0;
     let c_raw = 92.0;
     let c_comp = 92.0;
     let c_save = 80.0;
-    let c_type = 96.0;
-    let c_time = 128.0;
-    let c_name = (w - c_icon - c_raw - c_comp - c_save - c_type - c_time - 28.0).max(160.0);
+    let c_type = if narrow { 0.0 } else { 96.0 };
+    let c_time = if narrow { 0.0 } else { 128.0 };
+    let c_name = (w - c_icon - c_raw - c_comp - c_save - c_type - c_time - 28.0).max(140.0);
 
     // header
     let (hrect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
@@ -1412,8 +1558,10 @@ fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>) 
         p.text(Pos2::new(x_raw, y), Align2::RIGHT_CENTER, "原始大小", font(11.5), hc);
         p.text(Pos2::new(x_comp, y), Align2::RIGHT_CENTER, "压缩后", font(11.5), hc);
         p.text(Pos2::new(x_save, y), Align2::RIGHT_CENTER, "节省", font(11.5), hc);
-        p.text(Pos2::new(x_type, y), Align2::LEFT_CENTER, "类型", font(11.5), hc);
-        p.text(Pos2::new(x_time, y), Align2::LEFT_CENTER, "修改时间", font(11.5), hc);
+        if !narrow {
+            p.text(Pos2::new(x_type, y), Align2::LEFT_CENTER, "类型", font(11.5), hc);
+            p.text(Pos2::new(x_time, y), Align2::LEFT_CENTER, "修改时间", font(11.5), hc);
+        }
     }
 
     let mut new_sel: Option<usize> = None;
@@ -1456,8 +1604,10 @@ fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>) 
                     p.text(Pos2::new(x_raw, y), Align2::RIGHT_CENTER, "—", font(12.0), C_DIM);
                     p.text(Pos2::new(x_comp, y), Align2::RIGHT_CENTER, "—", font(12.0), C_DIM);
                     p.text(Pos2::new(x_save, y), Align2::RIGHT_CENTER, "—", font(12.0), C_DIM);
-                    p.text(Pos2::new(x_type, y), Align2::LEFT_CENTER, "文件夹", font(12.0), C_DIM);
-                    p.text(Pos2::new(x_time, y), Align2::LEFT_CENTER, "—", font(12.0), C_DIM);
+                    if !narrow {
+                        p.text(Pos2::new(x_type, y), Align2::LEFT_CENTER, "文件夹", font(12.0), C_DIM);
+                        p.text(Pos2::new(x_time, y), Align2::LEFT_CENTER, "—", font(12.0), C_DIM);
+                    }
                 } else {
                     p.text(Pos2::new(x_raw, y), Align2::RIGHT_CENTER, human(r.size), font(12.0), C_FG);
                     match r.comp {
@@ -1471,9 +1621,11 @@ fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>) 
                             p.text(Pos2::new(x_save, y), Align2::RIGHT_CENTER, "—", font(12.0), C_DIM);
                         }
                     }
-                    let tname = type_name(&r.name);
-                    p.text(Pos2::new(x_type, y), Align2::LEFT_CENTER, tname, font(12.0), C_DIM);
-                    p.text(Pos2::new(x_time, y), Align2::LEFT_CENTER, "—", font(12.0), C_DIM);
+                    if !narrow {
+                        let tname = type_name(&r.name);
+                        p.text(Pos2::new(x_type, y), Align2::LEFT_CENTER, tname, font(12.0), C_DIM);
+                        p.text(Pos2::new(x_time, y), Align2::LEFT_CENTER, "—", font(12.0), C_DIM);
+                    }
                 }
                 if resp.clicked() {
                     new_sel = Some(i);
@@ -1483,6 +1635,279 @@ fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>) 
         });
     if let Some(i) = new_sel {
         *selected = Some(i);
+    }
+}
+
+fn img_ext(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp")
+}
+
+fn looks_like_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"BM")
+        || (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+fn looks_like_text(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let probe = &bytes[..bytes.len().min(8192)];
+    if probe.starts_with(&[0xFF, 0xFE]) || probe.starts_with(&[0xFE, 0xFF]) || probe.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return true;
+    }
+    let mut ctrl = 0usize;
+    for &b in probe {
+        if b == 0 {
+            return false;
+        }
+        if b < 0x09 || (b > 0x0D && b < 0x20) {
+            ctrl += 1;
+        }
+    }
+    if ctrl * 100 > probe.len() * 5 {
+        return false;
+    }
+    if std::str::from_utf8(probe).is_ok() {
+        return true;
+    }
+    let (_, _, had) = encoding_rs::GBK.decode(probe);
+    !had
+}
+
+fn decode_text(bytes: &[u8], truncated: bool) -> (String, &'static str) {
+    let mut slice = bytes;
+    if truncated && std::str::from_utf8(slice).is_err() {
+        // the cut may land in the middle of a multi-byte sequence: trim up to 3 bytes
+        for k in 1..=3usize {
+            if slice.len() > k && std::str::from_utf8(&slice[..slice.len() - k]).is_ok() {
+                slice = &slice[..slice.len() - k];
+                break;
+            }
+        }
+    }
+    if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return (String::from_utf8_lossy(&slice[3..]).to_string(), "UTF-8");
+    }
+    if slice.starts_with(&[0xFF, 0xFE]) {
+        let (c, _, _) = encoding_rs::UTF_16LE.decode(&slice[2..]);
+        return (c.to_string(), "UTF-16 LE");
+    }
+    if slice.starts_with(&[0xFE, 0xFF]) {
+        let (c, _, _) = encoding_rs::UTF_16BE.decode(&slice[2..]);
+        return (c.to_string(), "UTF-16 BE");
+    }
+    if let Ok(s) = std::str::from_utf8(slice) {
+        return (s.to_string(), "UTF-8");
+    }
+    let (cow, _, had) = encoding_rs::GBK.decode(slice);
+    if !had {
+        (cow.to_string(), "GBK")
+    } else {
+        (String::from_utf8_lossy(slice).to_string(), "文本")
+    }
+}
+
+fn make_preview(ctx: &egui::Context, name: &str, _real_size: u64, bytes: Vec<u8>) -> PreviewState {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if img_ext(&ext) || looks_like_image(&bytes) {
+        match image::load_from_memory(&bytes) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                if w == 0 || h == 0 {
+                    return PreviewState::Error("无法解码图片".into());
+                }
+                if w.saturating_mul(h) > 40_000_000 {
+                    return PreviewState::Error(format!("图片分辨率过大（{}×{}），不加载预览", w, h));
+                }
+                let cimg = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+                let tex = ctx.load_texture("fuck-preview-img", cimg, egui::TextureOptions::LINEAR);
+                return PreviewState::Image { tex: Some(tex), w, h };
+            }
+            Err(e) => return PreviewState::Error(format!("图片解码失败：{}", e)),
+        }
+    }
+    let force_text = is_text_ext(&ext)
+        || matches!(
+            ext.as_str(),
+            "bat" | "cmd" | "ps1" | "properties" | "cfg" | "conf" | "env" | "gitignore" | "lock"
+        );
+    if force_text || looks_like_text(&bytes) {
+        const CAP: usize = 256 * 1024;
+        let truncated = bytes.len() > CAP;
+        let slice = &bytes[..bytes.len().min(CAP)];
+        let (text, enc) = decode_text(slice, truncated);
+        return PreviewState::Text { text, enc, truncated };
+    }
+    const HCAP: usize = 4096;
+    let shown = bytes.len().min(HCAP);
+    let mut out = String::with_capacity(shown * 4);
+    let mut off = 0usize;
+    while off < shown {
+        let end = (off + 16).min(shown);
+        out.push_str(&format!("{:08x}  ", off));
+        for i in 0..16 {
+            if off + i < end {
+                out.push_str(&format!("{:02x} ", bytes[off + i]));
+            } else {
+                out.push_str("   ");
+            }
+            if i == 7 {
+                out.push(' ');
+            }
+        }
+        out.push_str(" |");
+        for i in off..end {
+            let b = bytes[i];
+            out.push(if (0x20..0x7f).contains(&b) { b as char } else { '.' });
+        }
+        out.push_str("|\n");
+        off = end;
+    }
+    PreviewState::Hex { text: out, shown, total: bytes.len() }
+}
+
+fn pv_chip(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new()
+        .fill(C_SOFT)
+        .stroke(Stroke::new(1.0_f32, C_LINE))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(11.0).color(C_MUTED));
+        });
+}
+
+fn draw_preview(ui: &mut egui::Ui, a: &ArchiveView, sel: Option<usize>, state: &PreviewState) {
+    let row = sel.and_then(|i| a.rows.get(i));
+    let Some(r) = row else {
+        ui.add_space(48.0);
+        ui.vertical_centered(|ui| {
+            ui.label(egui::RichText::new("预览").size(13.0).strong().color(C_MUTED));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("在左侧点选一个文件，这里直接显示内容").size(12.0).color(C_DIM));
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new("支持文本（UTF-8 / GBK / UTF-16）、图片、二进制十六进制").size(11.5).color(C_DIM));
+        });
+        return;
+    };
+    let (code, col) = row_kind(r);
+    ui.horizontal_wrapped(|ui| {
+        let (ir, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
+        ui.painter().rect_filled(ir, CornerRadius::same(4), col);
+        ui.painter().text(
+            ir.center(),
+            Align2::CENTER_CENTER,
+            code,
+            font(if code.len() > 1 { 7.5 } else { 9.5 }),
+            Color32::WHITE,
+        );
+        let short = r.name.rsplit('/').next().unwrap_or(&r.name);
+        ui.add(egui::Label::new(egui::RichText::new(short).size(13.0).strong().color(C_FG)));
+    });
+    let info = if r.is_dir {
+        format!("文件夹 · {}", r.name.trim_end_matches('/'))
+    } else {
+        format!("{} · {}", human(r.size), type_name(&r.name))
+    };
+    ui.add(egui::Label::new(egui::RichText::new(info).size(11.5).color(C_MUTED)));
+    ui.add_space(6.0);
+    let (dr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(dr, CornerRadius::ZERO, C_LINE);
+    ui.add_space(8.0);
+    match state {
+        PreviewState::Empty => {
+            ui.label(egui::RichText::new("正在准备预览…").size(12.0).color(C_DIM));
+        }
+        PreviewState::Loading => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new("正在加载预览…").size(12.0).color(C_MUTED));
+            });
+        }
+        PreviewState::Dir { children } => {
+            ui.label(
+                egui::RichText::new(format!("文件夹，包含 {} 项（在左侧列表里查看）", children))
+                    .size(12.0)
+                    .color(C_MUTED),
+            );
+        }
+        PreviewState::TooBig(n) => {
+            ui.label(
+                egui::RichText::new(format!(
+                    "文件较大（{}），不加载预览。\n可以先解压到文件夹再查看。",
+                    human(*n)
+                ))
+                .size(12.0)
+                .color(C_MUTED),
+            );
+        }
+        PreviewState::Error(e) => {
+            ui.label(egui::RichText::new(e).size(12.0).color(Color32::from_rgb(0xb3, 0x2d, 0x2d)));
+        }
+        PreviewState::Text { text, enc, truncated } => {
+            ui.horizontal_wrapped(|ui| {
+                pv_chip(ui, &format!("文本 · {}", enc));
+                if *truncated {
+                    pv_chip(ui, "仅显示前 256 KB");
+                }
+            });
+            ui.add_space(4.0);
+            let h = ui.available_height().max(80.0);
+            egui::ScrollArea::vertical()
+                .id_salt("pv_text")
+                .auto_shrink([false, false])
+                .max_height(h)
+                .show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(text.as_str())
+                            .font(FontId::new(12.0, FontFamily::Monospace))
+                            .color(C_FG),
+                    ));
+                });
+        }
+        PreviewState::Hex { text, shown, total } => {
+            ui.horizontal_wrapped(|ui| {
+                pv_chip(ui, &format!("二进制 · 显示前 {} / {} 字节", shown, total));
+            });
+            ui.add_space(4.0);
+            let h = ui.available_height().max(80.0);
+            egui::ScrollArea::both()
+                .id_salt("pv_hex")
+                .auto_shrink([false, false])
+                .max_height(h)
+                .show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(text.as_str())
+                            .font(FontId::new(11.5, FontFamily::Monospace))
+                            .color(C_FG),
+                    ));
+                });
+        }
+        PreviewState::Image { tex, w, h } => {
+            ui.horizontal_wrapped(|ui| {
+                pv_chip(ui, &format!("图片 · {} × {}", w, h));
+            });
+            ui.add_space(6.0);
+            if let Some(t) = tex {
+                let max_w = ui.available_width();
+                let max_h = (ui.available_height() - 8.0).max(120.0);
+                let s = (max_w / *w as f32).min(max_h / *h as f32).min(1.0);
+                let size = Vec2::new((*w as f32 * s).max(1.0), (*h as f32 * s).max(1.0));
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(t.id(), size)));
+                });
+            }
+        }
     }
 }
 

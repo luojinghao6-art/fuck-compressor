@@ -317,3 +317,21 @@ mod tests {
         assert_eq!(items[0].data, b"abc");
     }
 }
+
+/// Read a single entry's bytes from raw tar data.
+pub fn tar_read_entry_bytes(data: &[u8], entry_path: &str) -> Result<Vec<u8>, String> {
+    let items = parse_tar(data)?;
+    let it = items
+        .iter()
+        .find(|i| i.name == entry_path)
+        .ok_or_else(|| format!("tar: entry not found: {}", entry_path))?;
+    if it.is_dir {
+        return Err("entry is a directory".into());
+    }
+    Ok(it.data.clone())
+}
+
+pub fn tar_read_entry(path: &std::path::Path, entry_path: &str) -> Result<Vec<u8>, String> {
+    let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    tar_read_entry_bytes(&data, entry_path)
+}

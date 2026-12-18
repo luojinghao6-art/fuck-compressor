@@ -276,3 +276,22 @@ pub fn list(archive_path: &Path, password: Option<&str>) -> Result<(Format, Vec<
     };
     Ok((fmt, items))
 }
+
+/// Read one entry's original bytes from any supported archive (for preview etc.).
+pub fn read_entry(archive_path: &Path, entry_path: &str, password: Option<&str>) -> Result<Vec<u8>, String> {
+    let head = read_head(archive_path, 512)?;
+    let fmt = detect_format(&head)?;
+    if password.is_some() && fmt != Format::Fuck {
+        return Err(format!("密码只支持 .fuck 格式（{} 格式不支持加密）", fmt.label()));
+    }
+    match fmt {
+        Format::Fuck => format::read_entry_fuck(archive_path, entry_path, password),
+        Format::Zip => zip::zip_read_entry(archive_path, entry_path),
+        Format::Tar => tar::tar_read_entry(archive_path, entry_path),
+        Format::TarGz => {
+            let data = fs::read(archive_path).map_err(|e| format!("cannot read {}: {}", archive_path.display(), e))?;
+            let tb = gzip::gzip_decompress(&data)?;
+            tar::tar_read_entry_bytes(&tb, entry_path)
+        }
+    }
+}

@@ -1023,6 +1023,46 @@ impl Parsed {
     }
 }
 
+/// Read a single file's original bytes from a .fuck archive (inverse filter applied, CRC32+SHA-256 verified).
+pub fn read_entry_fuck(path: &Path, entry_path: &str, password: Option<&str>) -> Result<Vec<u8>, String> {
+    let p = parse_and_unlock(path, password)?;
+    let idx_raw = p.decode_index_blob()?;
+    let entries = decode_index(&idx_raw)?;
+    let e = entries
+        .iter()
+        .find(|e| e.path == entry_path)
+        .ok_or_else(|| format!("entry not found: {}", entry_path))?;
+    if e.is_dir {
+        return Err("entry is a directory".into());
+    }
+    let solid = p.decode_solid()?;
+    let start = usize::try_from(e.stream_offset).map_err(|_| "fuck: entry offset too large".to_string())?;
+    let size = usize::try_from(e.size).map_err(|_| "fuck: entry size too large".to_string())?;
+    let end = start
+        .checked_add(size)
+        .ok_or_else(|| "fuck: entry offset overflow".to_string())?;
+    if end > solid.len() {
+        return Err(format!("fuck: entry {} out of range", e.path));
+    }
+    let raw = &solid[start..end];
+    let data: Vec<u8> = if e.filter == bcj::FILTER_X86 {
+        let mut v = raw.to_vec();
+        bcj::x86_backward(&mut v);
+        v
+    } else if e.filter == bcj::FILTER_NONE {
+        raw.to_vec()
+    } else {
+        return Err(format!("fuck: unknown filter {} for {}", e.filter, e.path));
+    };
+    if crc32(&data) != e.crc32 {
+        return Err(format!("fuck: crc mismatch for {}", e.path));
+    }
+    if sha256(&data) != e.sha256 {
+        return Err(format!("fuck: sha256 mismatch for {}", e.path));
+    }
+    Ok(data)
+}
+
 /// Read archive info without decrypting (reads only the 286-byte header).
 pub fn fuck_info(path: &Path) -> Result<FuckInfo, String> {
     use std::io::Read;

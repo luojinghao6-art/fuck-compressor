@@ -401,3 +401,17 @@ pub fn zip_extract(path: &Path, outdir: &Path) -> Result<usize, String> {
     }
     Ok(files)
 }
+
+/// Read a single entry's bytes from a zip archive (verified).
+pub fn zip_read_entry(path: &Path, entry_path: &str) -> Result<Vec<u8>, String> {
+    let z = zip_open(path)?;
+    let it = z
+        .items
+        .iter()
+        .find(|i| i.name == entry_path)
+        .ok_or_else(|| format!("zip: entry not found: {}", entry_path))?;
+    if it.is_dir {
+        return Err("entry is a directory".into());
+    }
+    z.entry_bytes(it)
+}
