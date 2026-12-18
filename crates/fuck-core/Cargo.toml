@@ -9,3 +9,4 @@ chacha20poly1305 = { version = "0.10.1", features = ["alloc"] }
 argon2 = "0.5"
 getrandom = "0.2"
 zeroize = "1"
+sha2 = "0.10.9"

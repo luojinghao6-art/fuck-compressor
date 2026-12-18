@@ -650,32 +650,122 @@ fn compress_segment(
 
 /// Compress the solid stream into the v3 segmented payload blob:
 /// [u32 seg_count] then per segment [codec u8, raw_len u64, comp_len u64] then concatenated data.
+/// Compressible runs are split into blocks of this size so they can be compressed in parallel
+/// (each block is independently compressed, exactly like the old 16 MiB segments).
+const PAR_BLOCK: usize = 4 << 20;
+
 fn compress_segmented(
     entries: &[Entry],
     solid: &[u8],
     strategy: Strategy,
     level_override: Option<u32>,
-    cb: &mut dyn FnMut(u64, u64),
+    cb: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Vec<u8> {
     let segs = build_segments(entries, solid, strategy);
-    let total = solid.len() as u64;
-    let mut table: Vec<u8> = Vec::with_capacity(4 + segs.len() * 17);
-    let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(segs.len());
-    table.extend_from_slice(&(segs.len() as u32).to_le_bytes());
-    let mut base: u64 = 0;
-    cb(0, total);
+    // Split compressible segments into PAR_BLOCK chunks; raw segments stay whole.
+    let mut units: Vec<(usize, usize, bool)> = Vec::new();
     for seg in &segs {
-        let data = &solid[seg.start..seg.end];
-        let seg_len = data.len() as u64;
-        let (codec, comp) = compress_segment(data, seg.raw, strategy, level_override, &mut |p| {
-            cb(base.saturating_add((p as u64).min(seg_len)), total)
+        if seg.raw || strategy == Strategy::Store {
+            units.push((seg.start, seg.end, seg.raw));
+        } else {
+            let mut p = seg.start;
+            while p < seg.end {
+                let q = (p + PAR_BLOCK).min(seg.end);
+                units.push((p, q, false));
+                p = q;
+            }
+        }
+    }
+    let total_raw = solid.len() as u64;
+    let results: Vec<std::sync::Mutex<Option<(u8, Vec<u8>)>>> = (0..units.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    let nthreads = if units.len() <= 1 || strategy == Strategy::Store {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(12)
+            .min(units.len())
+    };
+    cb(0, total_raw);
+    if nthreads <= 1 {
+        let mut done = 0u64;
+        for (i, &(s, e, raw)) in units.iter().enumerate() {
+            let data = &solid[s..e];
+            let seg_len = data.len() as u64;
+            let (codec, comp) = compress_segment(data, raw, strategy, level_override, &mut |p| {
+                cb(done.saturating_add((p as u64).min(seg_len)), total_raw);
+            });
+            done += seg_len;
+            cb(done.min(total_raw), total_raw);
+            *results[i].lock().unwrap() = Some((codec, comp));
+        }
+        cb(total_raw, total_raw);
+    } else {
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let done_bytes = AtomicU64::new(0);
+        let finished = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(nthreads);
+            for _ in 0..nthreads {
+                handles.push(scope.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= units.len() {
+                        break;
+                    }
+                    let (s, e, raw) = units[i];
+                    let data = &solid[s..e];
+                    let seg_len = (e - s) as u64;
+                    let mut last = 0u64;
+                    let (codec, comp) =
+                        compress_segment(data, raw, strategy, level_override, &mut |p| {
+                            let pp = (p as u64).min(seg_len);
+                            if pp > last {
+                                done_bytes.fetch_add(pp - last, Ordering::Relaxed);
+                                last = pp;
+                            }
+                        });
+                    if seg_len > last {
+                        done_bytes.fetch_add(seg_len - last, Ordering::Relaxed);
+                    }
+                    *results[i].lock().unwrap() = Some((codec, comp));
+                }));
+            }
+            // progress reporter owns the callback while workers only touch atomics
+            let rep = scope.spawn(|| {
+                loop {
+                    cb(done_bytes.load(Ordering::Relaxed).min(total_raw), total_raw);
+                    if finished.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                cb(total_raw, total_raw);
+            });
+            for h in handles {
+                let _ = h.join();
+            }
+            finished.store(true, Ordering::Relaxed);
+            let _ = rep.join();
         });
+    }
+
+    let mut table: Vec<u8> = Vec::with_capacity(4 + units.len() * 17);
+    let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(units.len());
+    table.extend_from_slice(&(units.len() as u32).to_le_bytes());
+    for (i, &(s, e, _)) in units.iter().enumerate() {
+        let (codec, comp) = results[i]
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or((CODEC_STORE, solid[s..e].to_vec()));
         table.push(codec);
-        table.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        table.extend_from_slice(&((e - s) as u64).to_le_bytes());
         table.extend_from_slice(&(comp.len() as u64).to_le_bytes());
         blobs.push(comp);
-        base += seg_len;
-        cb(base.min(total), total);
     }
     let total_len: usize = table.len() + blobs.iter().map(|b| b.len()).sum::<usize>();
     let mut out = Vec::with_capacity(total_len);
@@ -687,7 +777,17 @@ fn compress_segmented(
 }
 
 /// Parse and decompress the v3 segmented payload blob into the full solid stream.
-fn decompress_segmented(comp: &[u8], expected_raw: u64) -> Result<Vec<u8>, String> {
+/// One entry of the v3 payload segment table.
+#[derive(Clone, Debug)]
+pub struct PayloadSegment {
+    pub codec: u8,
+    pub raw_len: u64,
+    pub comp_off: usize,
+    pub comp_len: usize,
+}
+
+/// Parse + validate the v3 payload segment table (bounds, codec allow-list, global budget).
+pub fn parse_segment_table(comp: &[u8], expected_raw: u64) -> Result<Vec<PayloadSegment>, String> {
     if comp.len() < 4 {
         return Err("fuck: payload table truncated".into());
     }
@@ -735,25 +835,97 @@ fn decompress_segmented(comp: &[u8], expected_raw: u64) -> Result<Vec<u8>, Strin
         return Err("fuck: segment compressed lengths do not match payload".into());
     }
     check_segments_budget(&table, expected_raw)?;
-    let mut out: Vec<u8> = Vec::with_capacity((expected_raw as usize).min(256 << 20));
-    let mut p = table_len;
+    let mut out = Vec::with_capacity(n);
+    let mut off = table_len;
     for (codec, raw_len, comp_len) in table {
         let clen = usize::try_from(comp_len).map_err(|_| "fuck: segment too large".to_string())?;
-        let end = p
+        let end = off
             .checked_add(clen)
             .ok_or_else(|| "fuck: segment offset overflow".to_string())?;
         if end > comp.len() {
             return Err("fuck: segment data truncated".into());
         }
-        let piece = &comp[p..end];
-        let d = decompress_codec(codec, piece, raw_len)?;
-        if d.len() as u64 != raw_len {
+        out.push(PayloadSegment { codec, raw_len, comp_off: off, comp_len: clen });
+        off = end;
+    }
+    Ok(out)
+}
+
+fn decompress_segmented(comp: &[u8], expected_raw: u64) -> Result<Vec<u8>, String> {
+    let table = parse_segment_table(comp, expected_raw)?;
+    let expected = usize::try_from(expected_raw).map_err(|_| "fuck: payload too large".to_string())?;
+    let decompress_one = |seg: &PayloadSegment| -> Result<Vec<u8>, String> {
+        let piece = &comp[seg.comp_off..seg.comp_off + seg.comp_len];
+        let d = decompress_codec(seg.codec, piece, seg.raw_len)?;
+        if d.len() as u64 != seg.raw_len {
             return Err("fuck: segment raw length mismatch".into());
         }
-        out.extend_from_slice(&d);
-        p = end;
+        Ok(d)
+    };
+    // Decode independent segments in parallel (FCM segments are the slow ones).
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(table.len().max(1));
+    if nthreads <= 1 || table.len() <= 1 {
+        let mut out: Vec<u8> = Vec::with_capacity(expected.min(256 << 20));
+        for seg in &table {
+            out.extend_from_slice(&decompress_one(seg)?);
+        }
+        if out.len() != expected {
+            return Err("fuck: payload raw length mismatch".into());
+        }
+        return Ok(out);
     }
-    if out.len() as u64 != expected_raw {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let parts: Vec<std::sync::Mutex<Option<Result<Vec<u8>, String>>>> =
+        (0..table.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..nthreads {
+            scope.spawn(|| loop {
+                if first_err.lock().unwrap().is_some() {
+                    break;
+                }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= table.len() {
+                    break;
+                }
+                let r = decompress_one(&table[i]);
+                match &r {
+                    Err(e) => {
+                        let mut fe = first_err.lock().unwrap();
+                        if fe.is_none() {
+                            *fe = Some(e.clone());
+                        }
+                    }
+                    Ok(d) if d.len() as u64 != table[i].raw_len => {
+                        let mut fe = first_err.lock().unwrap();
+                        if fe.is_none() {
+                            *fe = Some("fuck: segment raw length mismatch".into());
+                        }
+                    }
+                    _ => {}
+                }
+                *parts[i].lock().unwrap() = Some(r);
+            });
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(expected.min(256 << 20));
+    for (i, part) in parts.into_iter().enumerate() {
+        let d = part
+            .into_inner()
+            .unwrap()
+            .ok_or_else(|| format!("fuck: segment {} was not decoded", i))?
+            ?;
+        out.extend_from_slice(&d);
+    }
+    if out.len() != expected {
         return Err("fuck: payload raw length mismatch".into());
     }
     Ok(out)
@@ -790,7 +962,7 @@ pub fn write_fuck_cb(
     entries: &mut [Entry],
     opts: &FuckOptions,
     solid_stream: &[u8],
-    cb: &mut dyn FnMut(u64, u64),
+    cb: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<WriteResult, String> {
     if let Some(pwd) = &opts.password {
         if pwd.is_empty() {
@@ -1019,7 +1191,8 @@ impl Parsed {
         Ok(raw)
     }
 
-    fn decode_solid(&self) -> Result<Vec<u8>, String> {
+    /// Decrypt (if needed) and integrity-check the compressed payload blob (segment table + data).
+    fn payload_blob(&self) -> Result<Vec<u8>, String> {
         let blob = &self.data[self.payload_start..];
         let comp: Vec<u8> = if let Some(dek) = &self.key {
             let mut pay_key = derive_subkey(dek, b"FUCK-PAYLOAD-v1");
@@ -1057,8 +1230,12 @@ impl Parsed {
         {
             return Err("fuck: payload integrity check failed".into());
         }
-        let raw = decompress_segmented(&comp, self.hdr.payload_raw_len)?;
-        Ok(raw)
+        Ok(comp)
+    }
+
+    fn decode_solid(&self) -> Result<Vec<u8>, String> {
+        let comp = self.payload_blob()?;
+        decompress_segmented(&comp, self.hdr.payload_raw_len)
     }
 }
 
@@ -1075,6 +1252,20 @@ pub fn read_all_fuck(path: &Path, password: Option<&str>) -> Result<(Vec<Entry>,
     let entries = decode_index(&idx_raw)?;
     let solid = p.decode_solid()?;
     Ok((entries, solid))
+}
+
+/// Open a .fuck archive lazily: decode header + index + decrypted payload blob and validate the
+/// segment table, but do NOT decompress any segment yet (used by `ArchiveReader` for fast previews).
+pub fn open_fuck_payload(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<(Vec<Entry>, Vec<u8>, Vec<PayloadSegment>), String> {
+    let p = parse_and_unlock(path, password)?;
+    let idx_raw = p.decode_index_blob()?;
+    let entries = decode_index(&idx_raw)?;
+    let blob = p.payload_blob()?;
+    let segs = parse_segment_table(&blob, p.hdr.payload_raw_len)?;
+    Ok((entries, blob, segs))
 }
 
 /// Read one entry out of an already-decoded index + solid stream (inverse filter applied, CRC/SHA verified).

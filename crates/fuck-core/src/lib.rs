@@ -132,7 +132,7 @@ pub fn compress_cb(
     password: Option<&str>,
     strategy: Strategy,
     level: Option<u32>,
-    cb: &mut dyn FnMut(u64, u64),
+    cb: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<CompressSummary, String> {
     let t0 = Instant::now();
     let fmt = format
@@ -316,13 +316,219 @@ pub fn read_entry(archive_path: &Path, entry_path: &str, password: Option<&str>)
 }
 
 enum ReaderInner {
-    Fuck { entries: Vec<archive::Entry>, solid: Vec<u8> },
+    Fuck(FuckLazy),
     Zip { data: Vec<u8>, items: Vec<zip::ZipItem> },
     Tar { data: Vec<u8> },
 }
 
-/// An opened archive whose decoded contents are cached in memory, so reading several entries
-/// (e.g. for preview) is instant instead of decompressing the whole archive each time.
+struct FuckLazy {
+    entries: Vec<archive::Entry>,
+    blob: Vec<u8>,
+    segments: Vec<format::PayloadSegment>,
+    seg_starts: Vec<u64>,
+    /// Fully decoded segment cache (LZC segments and FCM segments that have been decoded to the end).
+    decoded: Vec<Option<Vec<u8>>>,
+    /// The FCM segment currently being decoded incrementally (one at a time to bound memory).
+    active: Option<(usize, fcm::PartialFcm)>,
+}
+
+impl FuckLazy {
+    fn seg_index_for(&self, pos: u64) -> Option<usize> {
+        let idx = match self.seg_starts.binary_search(&pos) {
+            Ok(i) => i,
+            Err(i) => i.checked_sub(1)?,
+        };
+        if pos < self.seg_starts[idx] + self.segments[idx].raw_len {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn segment_slice(&mut self, si: usize, off: usize, len: usize) -> Result<Vec<u8>, String> {
+        self.segment_slice_cb(si, off, len, &mut |_, _| true)?
+            .ok_or_else(|| "fuck: decode cancelled".to_string())
+    }
+
+    /// Like `segment_slice`, with a progress/cancel callback forwarded to the FCM decoder
+    /// (`cb(produced_in_segment, target_in_segment) -> keep_going`). `Ok(None)` means cancelled;
+    /// work done so far stays cached for the next call.
+    fn segment_slice_cb(
+        &mut self,
+        si: usize,
+        off: usize,
+        len: usize,
+        cb: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let seg = self.segments[si].clone();
+        if (off as u64 + len as u64) > seg.raw_len {
+            return Err("fuck: segment slice out of range".into());
+        }
+        if seg.codec == format::CODEC_STORE {
+            let s = seg.comp_off + off;
+            let e = s + len;
+            if e > seg.comp_off + seg.comp_len {
+                return Err("fuck: store slice out of range".into());
+            }
+            return Ok(Some(self.blob[s..e].to_vec()));
+        }
+        if let Some(d) = &self.decoded[si] {
+            return Ok(Some(d[off..off + len].to_vec()));
+        }
+        match seg.codec {
+            format::CODEC_LZC => {
+                let piece = &self.blob[seg.comp_off..seg.comp_off + seg.comp_len];
+                let d = lzc::decompress(piece, seg.raw_len)?;
+                if d.len() as u64 != seg.raw_len {
+                    return Err("fuck: segment raw length mismatch".into());
+                }
+                let out = d[off..off + len].to_vec();
+                self.decoded[si] = Some(d);
+                Ok(Some(out))
+            }
+            format::CODEC_FCM => {
+                let need = off + len;
+                let same = matches!(&self.active, Some((a, _)) if *a == si);
+                if !same {
+                    let piece = &self.blob[seg.comp_off..seg.comp_off + seg.comp_len];
+                    let pf = fcm::PartialFcm::new(piece)?;
+                    if pf.raw_len() as u64 != seg.raw_len {
+                        return Err("fuck: segment raw length mismatch".into());
+                    }
+                    self.active = Some((si, pf));
+                }
+                let mut finished = false;
+                let out;
+                {
+                    let pf = &mut self.active.as_mut().unwrap().1;
+                    if !pf.ensure_cb(need, cb)? {
+                        return Ok(None);
+                    }
+                    out = pf.slice(off, need)?.to_vec();
+                    if pf.produced_len() as u64 == seg.raw_len {
+                        finished = true;
+                    }
+                }
+                if finished {
+                    if let Some((_, pf)) = self.active.take() {
+                        self.decoded[si] = Some(pf.into_data());
+                    }
+                }
+                Ok(Some(out))
+            }
+            other => Err(format!("fuck: unsupported segment codec {}", other)),
+        }
+    }
+
+    fn read_range(&mut self, start: u64, size: u64) -> Result<Vec<u8>, String> {
+        self.read_range_cb(start, size, &mut |_, _| true)?
+            .ok_or_else(|| "fuck: decode cancelled".to_string())
+    }
+
+    fn read_range_cb(
+        &mut self,
+        start: u64,
+        size: u64,
+        cb: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| "fuck: entry offset overflow".to_string())?;
+        let mut out = Vec::with_capacity((size as usize).min(64 << 20));
+        let mut pos = start;
+        while pos < end {
+            let si = self
+                .seg_index_for(pos)
+                .ok_or_else(|| "fuck: entry outside payload segments".to_string())?;
+            let seg_start = self.seg_starts[si];
+            let seg_raw = self.segments[si].raw_len;
+            let off = (pos - seg_start) as usize;
+            let seg_end = seg_start + seg_raw;
+            let take_end = end.min(seg_end);
+            let len = (take_end - pos) as usize;
+            let Some(piece) = self.segment_slice_cb(si, off, len, cb)? else {
+                return Ok(None);
+            };
+            out.extend_from_slice(&piece);
+            pos = take_end;
+        }
+        Ok(Some(out))
+    }
+
+    /// Estimated number of FCM-compressed bytes that still have to be decoded before this entry
+    /// can be read (0 for stored/LZC data or already-decoded segments).
+    fn entry_decode_cost(&self, name: &str) -> u64 {
+        let Some(e) = self.entries.iter().find(|e| e.path == name) else { return 0 };
+        let end = e.stream_offset.saturating_add(e.size);
+        let mut pos = e.stream_offset;
+        let mut cost = 0u64;
+        while pos < end {
+            let Some(si) = self.seg_index_for(pos) else { break };
+            let seg = &self.segments[si];
+            let seg_start = self.seg_starts[si];
+            let seg_end = seg_start.saturating_add(seg.raw_len);
+            let take_end = end.min(seg_end);
+            if seg.codec == format::CODEC_FCM && self.decoded[si].is_none() {
+                let need = (take_end - seg_start) as usize;
+                let produced = match &self.active {
+                    Some((a, pf)) if *a == si => pf.produced_len(),
+                    _ => 0,
+                };
+                if need > produced {
+                    cost = cost.saturating_add((need - produced) as u64);
+                }
+            }
+            pos = take_end;
+        }
+        cost
+    }
+
+    fn read_entry(&mut self, name: &str) -> Result<Vec<u8>, String> {
+        self.read_entry_cb(name, &mut |_, _| true)?
+            .ok_or_else(|| "fuck: decode cancelled".to_string())
+    }
+
+    /// Cancellable read. `cb(produced_in_current_segment, target_in_current_segment)` reports
+    /// decode progress for slow (FCM) segments; returning `false` aborts and returns `Ok(None)`.
+    fn read_entry_cb(
+        &mut self,
+        name: &str,
+        cb: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let e = self
+            .entries
+            .iter()
+            .find(|e| e.path == name)
+            .cloned()
+            .ok_or_else(|| format!("entry not found: {}", name))?;
+        if e.is_dir {
+            return Err("entry is a directory".into());
+        }
+        let Some(raw) = self.read_range_cb(e.stream_offset, e.size, cb)? else {
+            return Ok(None);
+        };
+        let data = if e.filter == bcj::FILTER_X86 {
+            let mut v = raw;
+            bcj::x86_backward(&mut v);
+            v
+        } else if e.filter == bcj::FILTER_NONE {
+            raw
+        } else {
+            return Err(format!("fuck: unknown filter {} for {}", e.filter, e.path));
+        };
+        if crc::crc32(&data) != e.crc32 {
+            return Err(format!("fuck: crc mismatch for {}", e.path));
+        }
+        if crc::sha256(&data) != e.sha256 {
+            return Err(format!("fuck: sha256 mismatch for {}", e.path));
+        }
+        Ok(Some(data))
+    }
+}
+
+/// An opened archive that reads entries lazily: for `.fuck` only the requested byte range is
+/// decoded (FCM segments are decoded incrementally up to the needed offset and cached), so
+/// previewing a file no longer decompresses the whole archive.
 pub struct ArchiveReader {
     inner: ReaderInner,
 }
@@ -336,8 +542,22 @@ impl ArchiveReader {
         }
         let inner = match fmt {
             Format::Fuck => {
-                let (entries, solid) = format::read_all_fuck(path, password)?;
-                ReaderInner::Fuck { entries, solid }
+                let (entries, blob, segments) = format::open_fuck_payload(path, password)?;
+                let mut seg_starts = Vec::with_capacity(segments.len());
+                let mut acc = 0u64;
+                for s in &segments {
+                    seg_starts.push(acc);
+                    acc = acc.saturating_add(s.raw_len);
+                }
+                let decoded = (0..segments.len()).map(|_| None).collect();
+                ReaderInner::Fuck(FuckLazy {
+                    entries,
+                    blob,
+                    segments,
+                    seg_starts,
+                    decoded,
+                    active: None,
+                })
             }
             Format::Zip => {
                 let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
@@ -357,11 +577,30 @@ impl ArchiveReader {
         Ok(ArchiveReader { inner })
     }
 
-    pub fn read_entry(&self, name: &str) -> Result<Vec<u8>, String> {
+    pub fn read_entry(&mut self, name: &str) -> Result<Vec<u8>, String> {
+        self.read_entry_cb(name, &mut |_, _| true)?
+            .ok_or_else(|| "fuck: decode cancelled".to_string())
+    }
+
+    /// Bytes of FCM data that must still be decoded before `name` can be read (0 = instant/cached).
+    pub fn entry_decode_cost(&mut self, name: &str) -> u64 {
         match &self.inner {
-            ReaderInner::Fuck { entries, solid } => format::entry_from_solid(entries, solid, name),
-            ReaderInner::Zip { data, items } => zip::zip_entry_from(data, items, name),
-            ReaderInner::Tar { data } => tar::tar_read_entry_bytes(data, name),
+            ReaderInner::Fuck(lz) => lz.entry_decode_cost(name),
+            _ => 0,
+        }
+    }
+
+    /// Cancellable read; `cb(produced_in_segment, target_in_segment)` reports progress for
+    /// slow FCM segments and cancels when it returns `false` (result is `Ok(None)`).
+    pub fn read_entry_cb(
+        &mut self,
+        name: &str,
+        cb: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        match &mut self.inner {
+            ReaderInner::Fuck(lz) => lz.read_entry_cb(name, cb),
+            ReaderInner::Zip { data, items } => zip::zip_entry_from(data, items, name).map(Some),
+            ReaderInner::Tar { data } => tar::tar_read_entry_bytes(data, name).map(Some),
         }
     }
 }

@@ -3,7 +3,8 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -81,12 +82,16 @@ impl ArchiveView {
 
 enum TaskOut {
     Preview(Result<(u64, usize, u64, Vec<u8>), (u64, usize, String)>),
-    Reader(u64, Result<Arc<fuck_core::ArchiveReader>, String>),
+    Reader(u64, Result<Arc<Mutex<fuck_core::ArchiveReader>>, String>),
     Listed(Result<ArchiveView, String>),
     Compressed(Result<(ArchiveView, String, Option<String>), String>),
     Extracted(Result<(String, PathBuf), String>),
     Opened(Result<(String, String), String>),
     Progress(u64, u64),
+    /// Preview decode progress: (preview_gen, row, produced_in_segment, target_in_segment)
+    PreviewProg(u64, usize, u64, u64),
+    /// Preview skipped instantly with a neutral note (e.g. expensive FCM decode for a binary file).
+    PreviewNote(u64, usize, String),
     Tested(Result<String, String>),
 }
 
@@ -139,6 +144,7 @@ enum PreviewState {
         children: usize,
     },
     TooBig(u64),
+    Note(String),
     Error(String),
 }
 
@@ -184,6 +190,8 @@ struct FuckApp {
     modal: Modal,
     preview_gen: u64,
     preview_state: PreviewState,
+    preview_cancel: Option<Arc<AtomicBool>>,
+    preview_prog: (u64, u64),
     pv_show: bool,
     pending_open: Option<PathBuf>,
     last_title: String,
@@ -191,7 +199,7 @@ struct FuckApp {
     last_opened: Option<String>,
     cwd: Vec<String>,
     archive_gen: u64,
-    reader: Option<Arc<fuck_core::ArchiveReader>>,
+    reader: Option<Arc<Mutex<fuck_core::ArchiveReader>>>,
     reader_loading: bool,
     reader_failed: bool,
     progress: (u64, u64),
@@ -219,6 +227,8 @@ impl FuckApp {
             modal: Modal::None,
             preview_gen: 0,
             preview_state: PreviewState::Empty,
+            preview_cancel: None,
+            preview_prog: (0, 0),
             pv_show: false,
             pending_open: None,
             last_title: String::new(),
@@ -507,7 +517,7 @@ impl FuckApp {
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let res = fuck_core::ArchiveReader::open(&path, pw.as_deref()).map(Arc::new);
+            let res = fuck_core::ArchiveReader::open(&path, pw.as_deref()).map(|r| Arc::new(Mutex::new(r)));
             let _ = tx.send(TaskOut::Reader(gen, res));
             ctx2.request_repaint();
         });
@@ -515,12 +525,23 @@ impl FuckApp {
 
     fn reset_preview(&mut self) {
         self.preview_gen = self.preview_gen.wrapping_add(1);
+        if let Some(t) = self.preview_cancel.take() {
+            t.store(true, Ordering::Relaxed);
+        }
+        self.preview_prog = (0, 0);
         self.preview_state = PreviewState::Empty;
     }
 
     fn poll_tasks(&mut self, ctx: &egui::Context) {
         while let Ok(out) = self.rx.try_recv() {
-            if !matches!(out, TaskOut::Preview(_) | TaskOut::Reader(..) | TaskOut::Progress(..)) {
+            if !matches!(
+                out,
+                TaskOut::Preview(_)
+                    | TaskOut::Reader(..)
+                    | TaskOut::Progress(..)
+                    | TaskOut::PreviewProg(..)
+                    | TaskOut::PreviewNote(..)
+            ) {
                 self.active = self.active.saturating_sub(1);
                 if self.active == 0 {
                     self.progress = (0, 0);
@@ -529,6 +550,16 @@ impl FuckApp {
             match out {
                 TaskOut::Progress(d, t) => {
                     self.progress = (d, t);
+                }
+                TaskOut::PreviewProg(gen, row, done, target) => {
+                    if gen == self.preview_gen && self.selected == Some(row) {
+                        self.preview_prog = (done, target);
+                    }
+                }
+                TaskOut::PreviewNote(gen, row, msg) => {
+                    if gen == self.preview_gen && self.selected == Some(row) {
+                        self.preview_state = PreviewState::Note(msg);
+                    }
                 }
                 TaskOut::Reader(gen, res) => {
                     if gen == self.archive_gen {
@@ -694,6 +725,9 @@ impl eframe::App for FuckApp {
         }
         self.poll_auto(ctx);
         self.poll_tasks(ctx);
+        if matches!(self.preview_state, PreviewState::Loading) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
 
         // drag & drop
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -1137,7 +1171,7 @@ impl eframe::App for FuckApp {
                                     .max_rect(inner)
                                     .layout(egui::Layout::top_down(egui::Align::Min)),
                             );
-                            draw_preview(&mut child, a, self.selected, &self.preview_state, &mut pv_act);
+                            draw_preview(&mut child, a, self.selected, &self.preview_state, &mut pv_act, self.preview_prog);
                         }
                     });
                 } else {
@@ -1349,6 +1383,7 @@ impl FuckApp {
             PreviewState::Image { w, h, .. } => format!("image({}x{})", w, h),
             PreviewState::Dir { children } => format!("dir({})", children),
             PreviewState::TooBig(n) => format!("toobig({})", n),
+            PreviewState::Note(m) => format!("note({})", m.chars().take(40).collect::<String>()),
             PreviewState::Error(e) => format!("error({})", e.replace('\n', " ")),
         };
         let cwd = if self.cwd.is_empty() { "/".to_string() } else { self.cwd.join("/") };
@@ -1713,13 +1748,28 @@ impl FuckApp {
         let do_launch = self.auto_dir.is_none() && std::env::var_os("FUCK_GUI_NO_LAUNCH").is_none();
         let pw = self.archive_pw.clone();
         self.active += 1;
+        self.progress = (0, 0);
         self.started = Instant::now();
         self.status = format!("正在用系统程序打开 {} …", short);
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
+            let txp = tx.clone();
+            let ctxp = ctx2.clone();
             let res = (|| -> Result<(String, String), String> {
-                let bytes = fuck_core::read_entry(&a.path, &row.name, pw.as_deref())?;
+                // Fresh reader: slow extraction here must not block previews in the main reader.
+                let mut r = fuck_core::ArchiveReader::open(&a.path, pw.as_deref())?;
+                let mut last = std::time::Instant::now();
+                let bytes = r
+                    .read_entry_cb(&row.name, &mut |d, t| {
+                        if last.elapsed().as_millis() >= 80 || d >= t {
+                            last = std::time::Instant::now();
+                            let _ = txp.send(TaskOut::Progress(d as u64, t as u64));
+                            ctxp.request_repaint();
+                        }
+                        true
+                    })?
+                    .ok_or_else(|| "cancelled".to_string())?;
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| format!("无法创建临时目录：{}", e))?;
                 }
@@ -1768,13 +1818,27 @@ impl FuckApp {
         let short = row.name.rsplit('/').next().unwrap_or(&row.name).to_string();
         let pw = self.archive_pw.clone();
         self.active += 1;
+        self.progress = (0, 0);
         self.started = Instant::now();
         self.status = format!("正在另存 {} …", short);
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
+            let txp = tx.clone();
+            let ctxp = ctx2.clone();
             let res = (|| -> Result<(String, String), String> {
-                let bytes = fuck_core::read_entry(&a.path, &row.name, pw.as_deref())?;
+                let mut r = fuck_core::ArchiveReader::open(&a.path, pw.as_deref())?;
+                let mut last = std::time::Instant::now();
+                let bytes = r
+                    .read_entry_cb(&row.name, &mut |d, t| {
+                        if last.elapsed().as_millis() >= 80 || d >= t {
+                            last = std::time::Instant::now();
+                            let _ = txp.send(TaskOut::Progress(d as u64, t as u64));
+                            ctxp.request_repaint();
+                        }
+                        true
+                    })?
+                    .ok_or_else(|| "cancelled".to_string())?;
                 std::fs::write(&dest, &bytes).map_err(|e| format!("无法写入 {}：{}", dest.display(), e))?;
                 Ok((format!("已另存为：{}", dest.display()), dest.to_string_lossy().to_string()))
             })();
@@ -1818,20 +1882,82 @@ impl FuckApp {
             self.preview_state = PreviewState::TooBig(row.size);
             return;
         }
-        // fast path: archive is already decoded in memory -> instant preview
+        // reader is ready: read the entry in a background thread (lazy/segmented decode, cached).
+        // A token lets a newer selection cancel this decode quickly (the decoded prefix is kept).
         if let Some(rd) = self.reader.clone() {
-            match rd.read_entry(&row.name) {
-                Ok(bytes) => {
-                    let real = bytes.len() as u64;
-                    self.preview_state = make_preview(ctx, &row.name, real, bytes);
-                }
-                Err(e) => {
-                    self.preview_state = PreviewState::Error(friendly_error(&e));
-                }
+            self.preview_state = PreviewState::Loading;
+            self.preview_prog = (0, 0);
+            if let Some(t) = self.preview_cancel.take() {
+                t.store(true, Ordering::Relaxed);
             }
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.preview_cancel = Some(cancel.clone());
+            let tx = self.tx.clone();
+            let ctx2 = ctx.clone();
+            let name = row.name.clone();
+            std::thread::spawn(move || {
+                // wait for the reader lock without blocking cancellation
+                let res = loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break None;
+                    }
+                    match rd.try_lock() {
+                        Ok(mut g) => {
+                            let cost = g.entry_decode_cost(&name);
+                            let ext = Path::new(&name)
+                                .extension()
+                                .map(|e| e.to_string_lossy().to_lowercase())
+                                .unwrap_or_default();
+                            let previewable = img_ext(&ext) || ext == "ico" || ext == "svg" || text_ext(&ext);
+                            if !previewable && cost > 512 * 1024 {
+                                let _ = tx.send(TaskOut::PreviewNote(
+                                    gen,
+                                    i,
+                                    format!(
+                                        "此文件是二进制文件，位于 FCM 高压缩段深处：在线预览需先解码约 {}（约 {} 秒）。\n双击列表或点「用默认程序打开」可在后台解压后用系统程序打开；也可点「解压到…」整包解压。",
+                                        human(cost),
+                                        cost / 150_000
+                                    ),
+                                ));
+                                ctx2.request_repaint();
+                                break None;
+                            }
+                            let mut last = std::time::Instant::now();
+                            let r = g.read_entry_cb(&name, &mut |done, target| {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return false;
+                                }
+                                if last.elapsed().as_millis() >= 80 || done >= target {
+                                    last = std::time::Instant::now();
+                                    let _ = tx.send(TaskOut::PreviewProg(
+                                        gen, i, done as u64, target as u64,
+                                    ));
+                                    ctx2.request_repaint();
+                                }
+                                true
+                            });
+                            break Some(r);
+                        }
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(15)),
+                    }
+                };
+                let msg = match res {
+                    None => None,
+                    Some(Ok(Some(bytes))) => {
+                        let real = bytes.len() as u64;
+                        Some(TaskOut::Preview(Ok((gen, i, real, bytes))))
+                    }
+                    Some(Ok(None)) => None, // cancelled; a newer selection owns the UI now
+                    Some(Err(e)) => Some(TaskOut::Preview(Err((gen, i, e)))),
+                };
+                if let Some(m) = msg {
+                    let _ = tx.send(m);
+                    ctx2.request_repaint();
+                }
+            });
             return;
         }
-        // not decoded yet: kick off the background decode (once) and wait for it
+        // reader still opening: show loading and let TaskOut::Reader re-trigger
         if !self.reader_failed {
             self.spawn_reader(ctx);
             self.preview_state = PreviewState::Loading;
@@ -3081,6 +3207,20 @@ fn img_ext(ext: &str) -> bool {
     matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp")
 }
 
+/// Extensions that are (almost always) text and cheap to preview.
+fn text_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "txt" | "md" | "markdown" | "json" | "xml" | "yaml" | "yml" | "toml" | "ini" | "cfg"
+            | "conf" | "config" | "log" | "csv" | "tsv" | "html" | "htm" | "css" | "scss"
+            | "less" | "js" | "mjs" | "cjs" | "ts" | "jsx" | "tsx" | "vue" | "rs" | "py"
+            | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "java" | "kt" | "go" | "rb" | "php"
+            | "lua" | "pl" | "sh" | "bash" | "bat" | "cmd" | "ps1" | "sql" | "lock" | "deps"
+            | "props" | "properties" | "env" | "gitignore" | "editorconfig" | "srt" | "ass"
+            | "vtt" | "tex" | "rst" | "gradle" | "cmake" | "mk" | "diff" | "patch"
+    )
+}
+
 fn looks_like_image(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG")
         || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
@@ -3230,7 +3370,14 @@ struct PreviewAct {
     save_as: bool,
 }
 
-fn draw_preview(ui: &mut egui::Ui, a: &ArchiveView, sel: Option<usize>, state: &PreviewState, act: &mut PreviewAct) {
+fn draw_preview(
+    ui: &mut egui::Ui,
+    a: &ArchiveView,
+    sel: Option<usize>,
+    state: &PreviewState,
+    act: &mut PreviewAct,
+    prog: (u64, u64),
+) {
     let row = sel.and_then(|i| a.rows.get(i));
     let Some(r) = row else {
         ui.add_space(48.0);
@@ -3306,11 +3453,17 @@ fn draw_preview(ui: &mut egui::Ui, a: &ArchiveView, sel: Option<usize>, state: &
         PreviewState::Loading => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(
-                    egui::RichText::new("正在解压读取压缩包（首次打开会慢一次，之后切换文件秒开）…")
-                        .size(12.0)
-                        .color(C_MUTED),
-                );
+                let (d, t) = prog;
+                let text = if t > 0 {
+                    format!(
+                        "正在按需解码压缩段 {} / {}（已解码部分会被缓存，切换文件不再重复）…",
+                        human(d),
+                        human(t)
+                    )
+                } else {
+                    "正在读取…".to_string()
+                };
+                ui.label(egui::RichText::new(text).size(12.0).color(C_MUTED));
             });
         }
         PreviewState::Dir { children } => {
@@ -3329,6 +3482,9 @@ fn draw_preview(ui: &mut egui::Ui, a: &ArchiveView, sel: Option<usize>, state: &
                 .size(12.0)
                 .color(C_MUTED),
             );
+        }
+        PreviewState::Note(m) => {
+            ui.label(egui::RichText::new(m).size(12.0).color(C_MUTED));
         }
         PreviewState::Error(e) => {
             ui.label(egui::RichText::new(e).size(12.0).color(Color32::from_rgb(0xb3, 0x2d, 0x2d)));

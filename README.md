@@ -7,11 +7,11 @@ Rust 自研压缩引擎 + `.fuck` 原生容器 + zip / tar / tar.gz 兼容读写
 - **FCM（主力，默认 size 策略）**：自研 bit-level 上下文混合 codec（`crates/fuck-core/src/fcm.rs`，全定点整数、跨平台逐位一致）。
   - 字节边界上下文（12 路）：order 0/1/2/3/4/6/8 哈希上下文 + word 模型 + 4 个稀疏上下文（(-2,-4)、(-1,-3)、(-1,-4)、(-2,-3,-5)）+ match 模型（8 字节哈希、4 字节回验、长度桶）
   - 每 bit：256 状态非平稳 bit-history 表 → 每模型独立 StateMap（22-bit 概率+计数）→ stretch → logistic mixer（32 组：bitpos × match 状态）→ 2 级 APM/SSE → 12-bit 二进制算术编码
-  - 内存：每实例约 50 MB 固定表（46 MB 上下文/匹配表 + 约 4.3 MB APM2）+ 历史缓冲（=输入大小）；速度约 0.4–0.6 MB/s（单线程，随机器负载波动）
+  - 内存：每实例约 50 MB 固定表（46 MB 上下文/匹配表 + 约 4.3 MB APM2）+ 历史缓冲（=输入大小）；单线程速度约 0.15–0.35 MB/s（大表随机访问受缓存影响大；本机实测文本 ~0.16–0.33 MB/s、随机/二进制 ~0.13 MB/s）
 - **BCJ 预处理**：自研可逆 x86/x64 near-call/jmp 地址归一化滤波器（`bcj.rs`），对 PE/ELF x86 可执行文件按文件自动启用，记录在索引条目的 filter 字段；实测 3 个 System32 exe 省 0.4–3.6%。
 - **LZC**：自研 LZ77（hash-chain + lazy）+ 自适应二进制 range coder。`fast` / `lzc` 策略使用。
 - **DEFLATE**：自研 RFC1951 编码器（动态/固定 Huffman + stored，package-merge 长度受限 Huffman）+ 解码器，用于 zip / tar.gz 兼容。
-- **gzip / CRC32 / SHA-256 / HMAC**：自研。加密用 RustCrypto `chacha20poly1305` + `argon2` + `getrandom` + `zeroize`（仅 4 个直接依赖，全部 MIT/Apache/BSD）。
+- **gzip / CRC32**：自研。加密与哈希用 RustCrypto `chacha20poly1305` + `argon2` + `sha2`（自动走 CPU SHA-NI）+ `getrandom` + `zeroize`（仅 5 个直接依赖，全部 MIT/Apache/BSD）。
 - **ZIP / tar**：自研容器读写（读支持 PAX path / GNU LongLink / Info-ZIP 0x7075 Unicode 文件名）。
 
 ## `.fuck` 格式（v0.4：version=3，头 286 字节，分段 payload）
@@ -24,7 +24,7 @@ Rust 自研压缩引擎 + `.fuck` 原生容器 + zip / tar / tar.gz 兼容读写
           | chunk_size | sha256(前 254B)
 [index]   索引（lzc/store 压缩；条目含 filter 字节；有密码时 XChaCha20-Poly1305 加密，隐藏文件名）
 [payload] 固实流（按扩展名排序拼接全部文件；x86 x64 PE/ELF 先过 BCJ；.NET IL-only 跳过）
-          → 按文件边界分段（不可压文件单独成 store 段；可压段 min(FCM, LZC-9)）
+          → 按文件边界分段（不可压文件单独成 store 段；可压段 min(FCM, LZC-9)，size 策略下再切成 4 MiB 子块）
           → 段表 [u32 n][codec,raw_len,comp_len]*n 置于压缩数据前 → 分 1MiB 块 AEAD 加密（有密码时）
 ```
 
@@ -33,6 +33,7 @@ Rust 自研压缩引擎 + `.fuck` 原生容器 + zip / tar / tar.gz 兼容读写
 - 每块 nonce = prefix(8)+块号(8)+0(8)；AAD = sha256(头 body) || kind || 块号 || 总块数；未加密头内未用字段须为规范 0。
 - 解压校验：头 sha256、AEAD tag、索引/载荷压缩数据 sha256、每文件 CRC32 + SHA-256（对解 filter 后的原始数据）。
 - 防 DoS：KDF 参数上限（m ≤ 256MiB、t ≤ 16、p ≤ 8）；分段解压预算**全局只计一次基数**：store 原长 + lzc 压缩×4096 + fcm 压缩×128 + 68MiB，总 raw 上限 4GiB、FCM 段 raw 合计 ≤1GiB，段 codec 仅 store/lzc/fcm；索引预算 comp×64+4MiB 且 ≤512MiB；zip/gzip 解压 comp×512+32MiB；LZC/FCM 截断流及时报错；路径穿越/大小写冲突写盘前全量校验。
+- **并行**：压缩时把可压段切成 4 MiB 子块、最多 12 个线程并行（`std::thread::scope`，进度经原子计数汇总回调）；整包解压/解包时各段并行解码（最多 8 线程）。预览走惰性按段解码（见 GUI 文档），只解码用到的 FCM 段前缀并缓存。
 - **不兼容旧存档**：v0.1.0（198 字节头）、v0.2.x（version=1）、v0.3.x（version=2）都会给出明确提示“旧格式存档不兼容，请重压”。
 
 ## CLI

@@ -28,7 +28,7 @@ const SQUASH_T: [i32; 33] = [
 ];
 
 #[inline]
-fn squash(d: i32) -> i32 {
+const fn squash(d: i32) -> i32 {
     if d > 2047 {
         return 4095;
     }
@@ -40,115 +40,89 @@ fn squash(d: i32) -> i32 {
     (SQUASH_T[i] * (128 - w) + SQUASH_T[i + 1] * w + 64) >> 7
 }
 
-struct Tables {
-    stretch: [i16; 4096],
-}
+const STRETCH: [i16; 4096] = build_stretch();
 
-fn tables() -> &'static Tables {
-    static T: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        let mut stretch = [0i16; 4096];
-        // invert squash: for each x in -2047..=2047, all p values mapping to x get x
-        let mut pi = 0i32;
-        for x in -2047..=2047 {
-            let p = squash(x);
-            while pi <= p && pi < 4096 {
-                stretch[pi as usize] = x as i16;
-                pi += 1;
-            }
-        }
-        while pi < 4096 {
-            stretch[pi as usize] = 2047;
+const fn build_stretch() -> [i16; 4096] {
+    let mut stretch = [0i16; 4096];
+    let mut pi = 0i32;
+    let mut x = -2047i32;
+    while x <= 2047 {
+        let p = squash(x);
+        while pi <= p && pi < 4096 {
+            stretch[pi as usize] = x as i16;
             pi += 1;
         }
-        Tables { stretch }
-    })
+        x += 1;
+    }
+    while pi < 4096 {
+        stretch[pi as usize] = 2047;
+        pi += 1;
+    }
+    stretch
 }
 
-#[inline]
+#[inline(always)]
 fn stretch(p: i32) -> i32 {
-    tables().stretch[p.clamp(0, 4095) as usize] as i32
+    let i = if p < 0 { 0 } else if p > 4095 { 4095 } else { p } as usize;
+    STRETCH[i] as i32
 }
 
 // ---------------- bit-history state machine ----------------
 
-struct StateTable {
-    next: [[u8; 2]; 256],
-}
+const NEXT: [[u8; 2]; 256] = build_next();
 
-fn state_table() -> &'static StateTable {
-    static T: std::sync::OnceLock<StateTable> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        let mut next = [[0u8; 2]; 256];
-        for s in 0..256usize {
-            let n0 = (s & 15) as u8;
-            let n1 = (s >> 4) as u8;
-            // bit = 1
-            let (mut a0, mut a1) = (n0, n1);
-            if a1 < 15 {
-                a1 += 1;
-            }
-            if a0 > 2 {
-                a0 = (a0 >> 1) + 1;
-            }
-            next[s][1] = (a1 << 4) | (a0 & 15);
-            // bit = 0
-            let (mut b0, mut b1) = (n0, n1);
-            if b0 < 15 {
-                b0 += 1;
-            }
-            if b1 > 2 {
-                b1 = (b1 >> 1) + 1;
-            }
-            next[s][0] = (b1 << 4) | (b0 & 15);
+const fn build_next() -> [[u8; 2]; 256] {
+    let mut next = [[0u8; 2]; 256];
+    let mut s = 0usize;
+    while s < 256 {
+        let n0 = (s & 15) as u8;
+        let n1 = (s >> 4) as u8;
+        // bit = 1
+        let (mut a0, mut a1) = (n0, n1);
+        if a1 < 15 {
+            a1 += 1;
         }
-        StateTable { next }
-    })
+        if a0 > 2 {
+            a0 = (a0 >> 1) + 1;
+        }
+        next[s][1] = (a1 << 4) | (a0 & 15);
+        // bit = 0
+        let (mut b0, mut b1) = (n0, n1);
+        if b0 < 15 {
+            b0 += 1;
+        }
+        if b1 > 2 {
+            b1 = (b1 >> 1) + 1;
+        }
+        next[s][0] = (b1 << 4) | (b0 & 15);
+        s += 1;
+    }
+    next
 }
 
 // ---------------- StateMap: state -> adaptive probability ----------------
 
-#[derive(Clone)]
-struct StateMap {
-    t: Vec<u32>, // (p22 << 10) | count
-}
-
-impl StateMap {
-    fn new() -> Self {
-        let mut t = vec![0u32; 256];
-        for s in 0..256usize {
-            let n0 = (s & 15) as u32;
-            let n1 = (s >> 4) as u32;
-            let p22 = ((n1 * 2 + 1) << 22) / ((n0 + n1) * 2 + 2);
-            let cnt = (n0 + n1).min(63);
-            t[s] = (p22.clamp(1, (1 << 22) - 1) << 10) | cnt;
-        }
-        StateMap { t }
+/// floor(65536 / (cnt + 2)) for cnt in 0..=1023: avoids integer division in the hot loop.
+const RATE_TABLE: [u32; 1024] = {
+    let mut t = [0u32; 1024];
+    let mut i = 0usize;
+    while i < 1024 {
+        t[i] = 65536 / (i as u32 + 2);
+        i += 1;
     }
+    t
+};
 
-    /// Flat-initialized map (probability 0.5, count 0) for arbitrary indices.
-    fn new_flat() -> Self {
-        StateMap {
-            t: vec![(1u32 << 21) << 10; 64],
-        }
-    }
-
-    #[inline]
-    fn predict(&self, state: u8) -> i32 {
-        (self.t[state as usize] >> 20) as i32 // 12-bit probability (p22 >> 10)
-    }
-
-    #[inline]
-    fn update(&mut self, state: u8, bit: u32) {
-        let e = &mut self.t[state as usize];
-        let p = (*e >> 10) as i64;
-        let cnt = (*e & 1023) as i64;
-        let target: i64 = if bit == 1 { (1 << 22) - 1 } else { 0 };
-        let rate = 65536 / (cnt + 2);
-        let np = p + (((target - p) * rate) >> 16);
-        let nc = (cnt + 1).min(1023);
-        *e = ((np as u32) << 10) | (nc as u32);
-    }
+/// StateMap entry update: adaptive probability `e = (p22 << 10) | count`.
+#[inline(always)]
+fn sm_update(e: &mut u32, bit: u32) {
+    let p = (*e >> 10) as i64;
+    let cnt = (*e & 1023) as i64;
+    let target: i64 = if bit == 1 { (1 << 22) - 1 } else { 0 };
+    let rate = RATE_TABLE[cnt as usize] as i64;
+    let np = p + (((target - p) * rate) >> 16);
+    let nc = (cnt + 1).min(1023);
+    *e = ((np as u32) << 10) | (nc as u32);
 }
 
 // ---------------- Mixer ----------------
@@ -409,7 +383,8 @@ fn mix_idx(base: u32, c0: u32, mask: u32) -> usize {
 
 struct Predictor {
     tb: Tables_,
-    sm: Vec<StateMap>, // NMODELS + 1 (match)
+    /// NMODELS + 1 (match) flat state maps, 256 entries each: (p22 << 10) | count.
+    sm: Vec<u32>,
     mixer: Mixer,
     apm1: Apm,
     apm2: Apm,
@@ -432,11 +407,20 @@ struct Predictor {
 
 impl Predictor {
     fn new() -> Self {
-        let mut sm = Vec::with_capacity(NMODELS + 1);
-        for _ in 0..NMODELS {
-            sm.push(StateMap::new());
+        let mut sm = vec![0u32; (NMODELS + 1) * 256];
+        for m in 0..NMODELS {
+            for s in 0..256usize {
+                let n0 = (s & 15) as u32;
+                let n1 = (s >> 4) as u32;
+                let p22 = ((n1 * 2 + 1) << 22) / ((n0 + n1) * 2 + 2);
+                let cnt = (n0 + n1).min(63);
+                sm[m * 256 + s] = (p22.clamp(1, (1 << 22) - 1) << 10) | cnt;
+            }
         }
-        sm.push(StateMap::new_flat()); // match model map
+        // match model map: flat 0.5 probability
+        for i in 0..64 {
+            sm[NMODELS * 256 + i] = (1u32 << 21) << 10;
+        }
         let mut p = Predictor {
             tb: Tables_::new(),
             sm,
@@ -565,11 +549,12 @@ impl Predictor {
     }
 
     /// Predict probability (12-bit, P(bit==1)) for next bit given c0 and bitpos.
+    #[inline(always)]
     fn predict(&mut self, c0: u32, bitpos: u32) -> i32 {
         let last = if self.buf.is_empty() {
             0usize
         } else {
-            *self.buf.last().unwrap() as usize
+            unsafe { *self.buf.get_unchecked(self.buf.len() - 1) as usize }
         };
         let idx0 = c0 as usize & 255;
         let idx1 = (last << 8) | (c0 as usize & 255);
@@ -588,23 +573,32 @@ impl Predictor {
             mix_idx(self.base[11], c0, (1 << TB_SPARSE) - 1),
         ];
         self.idx = idxs;
-        self.states[0] = self.tb.t0[idxs[0]];
-        self.states[1] = self.tb.t1[idxs[1]];
-        self.states[2] = self.tb.t2[idxs[2]];
-        self.states[3] = self.tb.t3[idxs[3]];
-        self.states[4] = self.tb.t4[idxs[4]];
-        self.states[5] = self.tb.t6[idxs[5]];
-        self.states[6] = self.tb.tw[idxs[6]];
-        self.states[7] = self.tb.t8[idxs[7]];
-        self.states[8] = self.tb.ts1[idxs[8]];
-        self.states[9] = self.tb.ts2[idxs[9]];
-        self.states[10] = self.tb.ts3[idxs[10]];
-        self.states[11] = self.tb.ts4[idxs[11]];
+        let states: [u8; NMODELS] = unsafe {
+            let tb = &self.tb;
+            [
+                *tb.t0.get_unchecked(idxs[0]),
+                *tb.t1.get_unchecked(idxs[1]),
+                *tb.t2.get_unchecked(idxs[2]),
+                *tb.t3.get_unchecked(idxs[3]),
+                *tb.t4.get_unchecked(idxs[4]),
+                *tb.t6.get_unchecked(idxs[5]),
+                *tb.tw.get_unchecked(idxs[6]),
+                *tb.t8.get_unchecked(idxs[7]),
+                *tb.ts1.get_unchecked(idxs[8]),
+                *tb.ts2.get_unchecked(idxs[9]),
+                *tb.ts3.get_unchecked(idxs[10]),
+                *tb.ts4.get_unchecked(idxs[11]),
+            ]
+        };
+        self.states = states;
 
         let mut x = [0i32; NINPUTS];
-        for m in 0..NMODELS {
-            let p = self.sm[m].predict(self.states[m]);
-            x[m] = stretch(p);
+        {
+            let sm = &self.sm;
+            for m in 0..NMODELS {
+                let e = unsafe { *sm.get_unchecked(m * 256 + states[m] as usize) };
+                x[m] = stretch((e >> 20) as i32);
+            }
         }
         // match model
         let mut match_state = 0usize; // 0 none, 1 active but invalid, 2 predbit=0, 3 predbit=1
@@ -614,9 +608,9 @@ impl Predictor {
                 self.m_predbit = pb;
                 match_state = 2 + pb as usize;
                 let lenb = self.m_len.min(31) as usize;
-                let pidx = ((lenb << 1) | pb as usize) as u8;
-                self.m_idx = pidx as usize;
-                let q = self.sm[NMODELS].predict(pidx); // P(bit == predbit)
+                let pidx = (lenb << 1) | pb as usize;
+                self.m_idx = pidx;
+                let q = (self.sm[NMODELS * 256 + pidx] >> 20) as i32; // P(bit == predbit)
                 if pb == 1 {
                     x[NMODELS] = stretch(q);
                 } else {
@@ -642,35 +636,43 @@ impl Predictor {
         self.pr
     }
 
+    #[inline(always)]
     fn update(&mut self, bit: u32, c0: u32) {
-        // update context tables + statemaps
-        for m in 0..NMODELS {
-            let s = self.states[m];
-            self.sm[m].update(s, bit);
-            let ns = state_table().next[s as usize][bit as usize];
-            let idx = self.idx[m];
-            match m {
-                0 => self.tb.t0[idx] = ns,
-                1 => self.tb.t1[idx] = ns,
-                2 => self.tb.t2[idx] = ns,
-                3 => self.tb.t3[idx] = ns,
-                4 => self.tb.t4[idx] = ns,
-                5 => self.tb.t6[idx] = ns,
-                6 => self.tb.tw[idx] = ns,
-                7 => self.tb.t8[idx] = ns,
-                8 => self.tb.ts1[idx] = ns,
-                9 => self.tb.ts2[idx] = ns,
-                10 => self.tb.ts3[idx] = ns,
-                11 => self.tb.ts4[idx] = ns,
-                _ => unreachable!("model index out of range"),
+        let b = bit as usize;
+        {
+            let tb = &mut self.tb;
+            let sm = &mut self.sm;
+            let st = self.states;
+            let idx = self.idx;
+            macro_rules! step {
+                ($m:expr, $tab:ident) => {{
+                    let s = st[$m] as usize;
+                    let e = unsafe { sm.get_unchecked_mut($m * 256 + s) };
+                    sm_update(e, bit);
+                    let ns = NEXT[s][b];
+                    unsafe { *tb.$tab.get_unchecked_mut(idx[$m]) = ns; }
+                }};
             }
-        }
-        // match model statemap
-        if self.m_active && self.m_valid {
-            let ok = (self.m_predbit == bit) as u32;
-            self.sm[NMODELS].update(self.m_idx as u8, ok);
-            if bit != self.m_predbit {
-                self.m_valid = false;
+            step!(0, t0);
+            step!(1, t1);
+            step!(2, t2);
+            step!(3, t3);
+            step!(4, t4);
+            step!(5, t6);
+            step!(6, tw);
+            step!(7, t8);
+            step!(8, ts1);
+            step!(9, ts2);
+            step!(10, ts3);
+            step!(11, ts4);
+            // match model statemap
+            if self.m_active && self.m_valid {
+                let ok = (self.m_predbit == bit) as u32;
+                let e = unsafe { sm.get_unchecked_mut(NMODELS * 256 + self.m_idx) };
+                sm_update(e, ok);
+                if bit != self.m_predbit {
+                    self.m_valid = false;
+                }
             }
         }
         // mixer + apm
@@ -751,6 +753,147 @@ pub fn decompress(comp: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Incremental FCM decoder: produces output bytes on demand, so callers can stop early
+/// (e.g. previewing a file near the start of a large segment without decoding the whole thing).
+pub struct PartialFcm {
+    pred: Option<Predictor>,
+    raw_len: usize,
+    data: Vec<u8>,
+    pos: usize,
+    x1: u32,
+    x2: u32,
+    x: u32,
+    out: Vec<u8>,
+}
+
+impl PartialFcm {
+    pub fn new(comp: &[u8]) -> Result<Self, String> {
+        if comp.len() < 8 {
+            return Err("fcm: stream too short".into());
+        }
+        let raw_len = u64::from_le_bytes(comp[..8].try_into().unwrap()) as usize;
+        let data = comp[8..].to_vec();
+        let mut p = PartialFcm {
+            pred: None,
+            raw_len,
+            data,
+            pos: 0,
+            x1: 0,
+            x2: 0xFFFF_FFFF,
+            x: 0,
+            out: Vec::new(),
+        };
+        if raw_len == 0 {
+            return Ok(p);
+        }
+        for _ in 0..4 {
+            if p.pos >= p.data.len() {
+                return Err("fcm: truncated stream".into());
+            }
+            let b = p.data[p.pos];
+            p.pos += 1;
+            p.x = (p.x << 8) | b as u32;
+        }
+        let mut pred = Predictor::new();
+        pred.buf.reserve(raw_len.min(64 << 20));
+        pred.byte_start();
+        p.pred = Some(pred);
+        Ok(p)
+    }
+
+    pub fn raw_len(&self) -> usize {
+        self.raw_len
+    }
+
+    pub fn produced_len(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Decode until at least `target` bytes have been produced (clamped to raw_len).
+    pub fn ensure(&mut self, target: usize) -> Result<(), String> {
+        self.ensure_cb(target, &mut |_, _| true).map(|_| ())
+    }
+
+    /// Like [`ensure`], but periodically invokes `cb(produced, target)` (about every 8 KiB).
+    /// Returning `false` from `cb` cancels decoding; the bytes produced so far are kept, so a
+    /// later call resumes where it stopped. Returns `Ok(false)` when cancelled.
+    pub fn ensure_cb(
+        &mut self,
+        target: usize,
+        cb: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<bool, String> {
+        let target = target.min(self.raw_len);
+        let mut next_report = self.out.len().saturating_add(8192);
+        while self.out.len() < target {
+            if self.out.len() >= next_report {
+                if !cb(self.out.len(), target) {
+                    return Ok(false);
+                }
+                next_report = self.out.len().saturating_add(8192);
+            }
+            let mut x1 = self.x1;
+            let mut x2 = self.x2;
+            let mut x = self.x;
+            let mut pos = self.pos;
+            let mut c0: u32 = 1;
+            let mut err = false;
+            {
+                let Some(pred) = self.pred.as_mut() else {
+                    return Err("fcm: decoder exhausted".into());
+                };
+                for bitpos in 0..8u32 {
+                    let p = pred.predict(c0, bitpos).clamp(1, 4095) as u32;
+                    let xmid = x1 + ((x2 - x1) >> 12) * p;
+                    let bit = if x <= xmid { 1u32 } else { 0u32 };
+                    if bit == 1 {
+                        x2 = xmid;
+                    } else {
+                        x1 = xmid + 1;
+                    }
+                    while (x1 ^ x2) & 0xFF00_0000 == 0 {
+                        x1 <<= 8;
+                        x2 = (x2 << 8) | 0xFF;
+                        if pos >= self.data.len() {
+                            err = true;
+                            break;
+                        }
+                        x = (x << 8) | self.data[pos] as u32;
+                        pos += 1;
+                    }
+                    if err {
+                        break;
+                    }
+                    pred.update(bit, c0);
+                    c0 = (c0 << 1) | bit;
+                }
+            }
+            self.x1 = x1;
+            self.x2 = x2;
+            self.x = x;
+            self.pos = pos;
+            if err {
+                return Err("fcm: truncated stream".into());
+            }
+            self.out.push((c0 & 255) as u8);
+        }
+        if !cb(self.out.len(), target) {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub fn slice(&self, start: usize, end: usize) -> Result<&[u8], String> {
+        if end > self.out.len() || start > end {
+            return Err("fcm: slice out of range".into());
+        }
+        Ok(&self.out[start..end])
+    }
+
+    pub fn into_data(self) -> Vec<u8> {
+        self.out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,6 +928,20 @@ mod tests {
             ));
         }
         roundtrip(s.as_bytes());
+    }
+
+    #[test]
+    fn partial_decoder_matches() {
+        let data: Vec<u8> = b"the quick brown fox jumps over the lazy dog. ".iter().cloned().cycle().take(50000).collect();
+        let c = compress(&data);
+        let mut pf = PartialFcm::new(&c).unwrap();
+        assert_eq!(pf.raw_len(), data.len());
+        pf.ensure(100).unwrap();
+        assert_eq!(pf.slice(0, 100).unwrap(), &data[..100]);
+        pf.ensure(30000).unwrap();
+        assert_eq!(pf.slice(29990, 30000).unwrap(), &data[29990..30000]);
+        pf.ensure(data.len()).unwrap();
+        assert_eq!(pf.into_data(), data);
     }
 
     #[test]

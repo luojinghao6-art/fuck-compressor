@@ -85,7 +85,7 @@ pub fn create_zip_cb(
     out_path: &Path,
     entries: &[Entry],
     level: u32,
-    cb: &mut dyn FnMut(u64, u64),
+    cb: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<(), String> {
     let total: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.data.len() as u64).sum();
     let mut done: u64 = 0;
