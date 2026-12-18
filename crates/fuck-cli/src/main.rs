@@ -191,10 +191,14 @@ fn cmd_compress(a: &Args) -> Result<(), String> {
         human(sum.out_bytes),
         sum.out_bytes
     );
-    println!(
-        "  压缩率: {:.2}%  节省: {:.2}%  用时: {} ms",
-        ratio, save, sum.elapsed_ms
-    );
+    if sum.raw_bytes == 0 {
+        println!("  压缩率: — (空归档)  用时: {} ms", sum.elapsed_ms);
+    } else {
+        println!(
+            "  压缩率: {:.2}%  节省: {:.2}%  用时: {} ms",
+            ratio, save, sum.elapsed_ms
+        );
+    }
     Ok(())
 }
 

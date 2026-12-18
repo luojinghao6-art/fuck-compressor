@@ -209,10 +209,7 @@ impl HeaderRaw {
     }
 
     fn parse(data: &[u8]) -> Result<HeaderRaw, String> {
-        if data.len() < HEADER_LEN {
-            return Err("fuck: file too small for header".into());
-        }
-        if &data[0..4] != MAGIC {
+        if data.len() < 4 || &data[0..4] != MAGIC {
             return Err("fuck: bad magic".into());
         }
         // v0.1.0 legacy archive (198-byte header, sha256 over first 166 bytes)
@@ -220,6 +217,9 @@ impl HeaderRaw {
             return Err(
                 "fuck: v0.1.0 旧格式存档不兼容 (198 字节头)，请用旧版程序解压或重新压缩".to_string(),
             );
+        }
+        if data.len() < HEADER_LEN {
+            return Err("fuck: file too small for header".into());
         }
         if data[4] != VERSION {
             if data[4] == 1 {
@@ -365,8 +365,11 @@ impl HeaderRaw {
             {
                 return Err("fuck: stored length fields inconsistent".into());
             }
+            if self.archive_id != [0u8; 16] || self.nonce_prefix != [0u8; 8] || self.chunk_size != 0 {
+                return Err("fuck: non-canonical fields in plaintext archive".into());
+            }
         }
-        if self.chunk_size < MIN_CHUNK || self.chunk_size > MAX_CHUNK {
+        if encrypted && (self.chunk_size < MIN_CHUNK || self.chunk_size > MAX_CHUNK) {
             return Err("fuck: bad chunk size in header".into());
         }
         if self.index_codec > CODEC_FCM || self.payload_codec > CODEC_FCM {
@@ -389,20 +392,36 @@ fn chunk_count(comp_len: u64, chunk_size: u64) -> u64 {
     }
 }
 
-fn decompress_codec(codec: u8, comp: &[u8], raw_len: u64) -> Result<Vec<u8>, String> {
-    if codec == CODEC_FCM {
-        // FCM decodes at ~1 MB/s and allocates ~2x raw_len + 34 MB: stricter budget.
-        let budget = (comp.len() as u64).saturating_mul(1024).saturating_add(16 << 20);
-        if raw_len > budget || raw_len > (1 << 30) {
-            return Err(format!(
-                "fcm decompression budget exceeded: {} bytes requested from {} compressed bytes",
-                raw_len,
-                comp.len()
-            ));
-        }
-    } else {
-        check_decompress_budget(comp.len() as u64, raw_len)?;
+/// Per-codec decompression budget (balances compression bombs vs. legitimately extreme ratios).
+pub fn check_codec_budget(codec: u8, comp_len: u64, raw_len: u64) -> Result<(), String> {
+    let (budget, cap, name) = match codec {
+        CODEC_FCM => (
+            comp_len.saturating_mul(512).saturating_add(4 << 20),
+            1u64 << 30,
+            "fcm",
+        ),
+        CODEC_LZC => (
+            comp_len.saturating_mul(4096).saturating_add(64 << 20),
+            2u64 << 30,
+            "lzc",
+        ),
+        _ => (
+            comp_len.saturating_mul(512).saturating_add(32 << 20),
+            4u64 << 30,
+            "deflate/store",
+        ),
+    };
+    if raw_len > budget || raw_len > cap {
+        return Err(format!(
+            "{} decompression budget exceeded: {} bytes requested from {} compressed bytes",
+            name, raw_len, comp_len
+        ));
     }
+    Ok(())
+}
+
+fn decompress_codec(codec: u8, comp: &[u8], raw_len: u64) -> Result<Vec<u8>, String> {
+    check_codec_budget(codec, comp.len() as u64, raw_len)?;
     match codec {
         CODEC_STORE => {
             if comp.len() as u64 != raw_len {
@@ -444,10 +463,21 @@ fn compress_solid(stream: &[u8], strategy: Strategy, level_override: Option<u32>
             if looks_incompressible(stream) {
                 return (CODEC_STORE, stream.to_vec());
             }
-            let lvl = level_override.unwrap_or(9).clamp(1, 9);
-            let lz = lzc::compress(stream, lvl);
-            let fc = fcm::compress(stream);
-            let best = if fc.len() <= lz.len() { (CODEC_FCM, fc) } else { (CODEC_LZC, lz) };
+            // size strategy ignores -l: always uses LZC level 9 as the fallback candidate.
+            // Run FCM first (its tables are dropped when compress() returns), then LZC, so peak
+            // memory is max(FCM, LZC) instead of the sum. FCM is skipped above 1 GiB (its
+            // decompression budget cap), leaving LZC as the result.
+            let _ = level_override;
+            let fc = if (stream.len() as u64) <= (1u64 << 30) {
+                Some(fcm::compress(stream))
+            } else {
+                None
+            };
+            let lz = lzc::compress(stream, 9);
+            let best = match fc {
+                Some(fc) if fc.len() <= lz.len() => (CODEC_FCM, fc),
+                _ => (CODEC_LZC, lz),
+            };
             if best.1.len() < stream.len() {
                 best
             } else {
@@ -506,13 +536,19 @@ pub fn write_fuck(
     };
 
     let encrypted = opts.password.is_some();
-    let chunk_size = (opts.chunk_size as u64).max(MIN_CHUNK).min(MAX_CHUNK);
+    let chunk_size = if encrypted {
+        (opts.chunk_size as u64).max(MIN_CHUNK).min(MAX_CHUNK)
+    } else {
+        0
+    };
     let nchunks = chunk_count(payload_comp.len() as u64, chunk_size);
 
     let mut archive_id = [0u8; 16];
-    random_bytes(&mut archive_id)?;
     let mut nonce_prefix = [0u8; 8];
-    random_bytes(&mut nonce_prefix)?;
+    if encrypted {
+        random_bytes(&mut archive_id)?;
+        random_bytes(&mut nonce_prefix)?;
+    }
     let mut salt = [0u8; 16];
     let mut wrap_nonce = [0u8; 24];
     let mut wrapped = [0u8; 48];
@@ -718,7 +754,7 @@ impl Parsed {
             let chunk_size = self.hdr.chunk_size as usize;
             let comp_len = self.hdr.payload_comp_len as usize;
             let total_chunks = chunk_count(comp_len as u64, self.hdr.chunk_size) as usize;
-            check_decompress_budget(comp_len as u64, self.hdr.payload_raw_len)?;
+            check_codec_budget(self.hdr.payload_codec, comp_len as u64, self.hdr.payload_raw_len)?;
             let mut out = Vec::with_capacity(comp_len.min(256 << 20));
             let mut pos = 0usize;
             for i in 0..total_chunks {
@@ -798,7 +834,8 @@ pub fn list_fuck(path: &Path, password: Option<&str>) -> Result<Vec<Entry>, Stri
     decode_index(&raw)
 }
 
-/// Extract all entries into outdir. Verifies size/crc32/sha256 for every file.
+/// Extract all entries into outdir. All entries are validated (path, range, filter, crc32, sha256)
+/// before anything is written, so failures never leave partial output.
 pub fn extract_fuck(path: &Path, outdir: &Path, password: Option<&str>) -> Result<usize, String> {
     let p = parse_and_unlock(path, password)?;
     let idx_raw = p.decode_index_blob()?;
@@ -806,18 +843,18 @@ pub fn extract_fuck(path: &Path, outdir: &Path, password: Option<&str>) -> Resul
     let solid = p.decode_solid()?;
     let names: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     let rels = validate_extract_paths(&names)?;
-    fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
-    let mut files = 0usize;
-    for (e, rel) in entries.iter().zip(rels.iter()) {
-        let dest = outdir.join(rel);
+
+    // pass 1: validate + decode every entry
+    let mut payloads: Vec<Option<std::borrow::Cow<[u8]>>> = Vec::with_capacity(entries.len());
+    for (e, _rel) in entries.iter().zip(rels.iter()) {
         if e.is_dir {
-            fs::create_dir_all(&dest)
-                .map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
+            payloads.push(None);
             continue;
         }
-        let start = e.stream_offset as usize;
+        let start = usize::try_from(e.stream_offset).map_err(|_| "fuck: entry offset too large".to_string())?;
+        let size = usize::try_from(e.size).map_err(|_| "fuck: entry size too large".to_string())?;
         let end = start
-            .checked_add(e.size as usize)
+            .checked_add(size)
             .ok_or_else(|| "fuck: entry offset overflow".to_string())?;
         if end > solid.len() {
             return Err(format!("fuck: entry {} out of range", e.path));
@@ -838,11 +875,25 @@ pub fn extract_fuck(path: &Path, outdir: &Path, password: Option<&str>) -> Resul
         if sha256(&data) != e.sha256 {
             return Err(format!("fuck: sha256 mismatch for {}", e.path));
         }
+        payloads.push(Some(data));
+    }
+
+    // pass 2: write
+    fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
+    let mut files = 0usize;
+    for ((e, rel), payload) in entries.iter().zip(rels.iter()).zip(payloads.into_iter()) {
+        let dest = outdir.join(rel);
+        if e.is_dir {
+            fs::create_dir_all(&dest)
+                .map_err(|err| format!("cannot create {}: {}", dest.display(), err))?;
+            continue;
+        }
+        let data = payload.unwrap();
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+                .map_err(|err| format!("cannot create {}: {}", parent.display(), err))?;
         }
-        fs::write(&dest, &data).map_err(|e| format!("cannot write {}: {}", dest.display(), e))?;
+        fs::write(&dest, &data).map_err(|err| format!("cannot write {}: {}", dest.display(), err))?;
         files += 1;
     }
     Ok(files)

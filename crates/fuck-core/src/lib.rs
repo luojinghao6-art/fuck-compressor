@@ -126,7 +126,7 @@ pub fn compress(
         .or_else(|| Format::from_path(out))
         .unwrap_or(Format::Fuck);
     if password.is_some() && fmt != Format::Fuck {
-        return Err("v1: 加密只支持 .fuck 格式；zip/tar 格式请去掉 -p 或改用 .fuck".into());
+        return Err("加密只支持 .fuck 格式；zip/tar 格式请去掉 -p 或改用 .fuck".into());
     }
     let mut entries = archive::collect_inputs(inputs)?;
     let raw_bytes: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
@@ -262,10 +262,7 @@ pub fn list(archive_path: &Path, password: Option<&str>) -> Result<(Format, Vec<
         Format::TarGz => {
             let data = fs::read(archive_path).map_err(|e| format!("cannot read: {}", e))?;
             let tb = gzip::gzip_decompress(&data)?;
-            let tmp = std::env::temp_dir().join(format!("fuck_tar_list_{}.tar", std::process::id()));
-            fs::write(&tmp, &tb).map_err(|e| format!("temp write: {}", e))?;
-            let v = tar::tar_list(&tmp)?;
-            let _ = fs::remove_file(&tmp);
+            let v = tar::tar_list_bytes(&tb)?;
             v.into_iter()
                 .map(|t| ListItem {
                     path: t.name,

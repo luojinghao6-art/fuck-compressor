@@ -16,9 +16,21 @@ pub fn detect_x86(data: &[u8]) -> bool {
     // PE: MZ, e_lfanew at 0x3C, "PE\0\0", machine i386 (0x14c) or x86-64 (0x8664)
     if data.len() >= 0x40 && &data[0..2] == b"MZ" {
         let off = u32::from_le_bytes([data[0x3C], data[0x3D], data[0x3E], data[0x3F]]) as usize;
-        if off.checked_add(6).map(|e| e <= data.len()).unwrap_or(false) && &data[off..off + 4] == b"PE\0\0" {
+        if off
+            .checked_add(24)
+            .map(|e| e <= data.len())
+            .unwrap_or(false)
+            && &data[off..off + 4] == b"PE\0\0"
+        {
             let machine = u16::from_le_bytes([data[off + 4], data[off + 5]]);
-            return machine == 0x014c || machine == 0x8664;
+            if machine != 0x014c && machine != 0x8664 {
+                return false;
+            }
+            // Skip IL-only (.NET) assemblies: BCJ over their metadata/IL bytes hurts compression.
+            if is_dotnet_only(data, off + 24) {
+                return false;
+            }
+            return true;
         }
     }
     // ELF: 64/32-bit little-endian, e_machine 3 (x86) or 62 (x86-64)
@@ -27,6 +39,34 @@ pub fn detect_x86(data: &[u8]) -> bool {
         return machine == 3 || machine == 62;
     }
     false
+}
+
+/// Returns true if the PE optional header declares a CLR runtime header (data directory #14)
+/// with non-zero RVA and size, i.e. a managed (.NET) assembly.
+fn is_dotnet_only(data: &[u8], opt: usize) -> bool {
+    if opt + 2 > data.len() {
+        return false;
+    }
+    let magic = u16::from_le_bytes([data[opt], data[opt + 1]]);
+    let (num_rva_off, dirs_off) = match magic {
+        0x10b => (92usize, 96usize),   // PE32
+        0x20b => (108usize, 112usize), // PE32+
+        _ => return false,
+    };
+    if opt + num_rva_off + 4 > data.len() {
+        return false;
+    }
+    let num_rva = u32::from_le_bytes(data[opt + num_rva_off..opt + num_rva_off + 4].try_into().unwrap());
+    if num_rva <= 14 {
+        return false;
+    }
+    let e = opt + dirs_off + 14 * 8;
+    if e + 8 > data.len() {
+        return false;
+    }
+    let rva = u32::from_le_bytes(data[e..e + 4].try_into().unwrap());
+    let size = u32::from_le_bytes(data[e + 4..e + 8].try_into().unwrap());
+    rva != 0 && size != 0
 }
 
 #[inline]

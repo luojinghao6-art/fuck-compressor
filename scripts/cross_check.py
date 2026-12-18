@@ -1,7 +1,7 @@
 """Cross-validation of our self-developed DEFLATE / ZIP / tar.gz against Python's zlib/zipfile/tarfile."""
 import os, sys, subprocess, tempfile, zipfile, tarfile, gzip, zlib, hashlib, random, shutil
 
-FUCK = sys.argv[1] if len(sys.argv) > 1 else r"D:\claude\fuck\target\x86_64-pc-windows-gnu\release\fuck.exe"
+FUCK = sys.argv[1] if len(sys.argv) > 1 else r"D:\claude\fuck\target\release\fuck.exe"
 fails = []
 
 def check(cond, msg):

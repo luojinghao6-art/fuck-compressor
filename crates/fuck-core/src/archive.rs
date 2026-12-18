@@ -244,6 +244,17 @@ pub fn sanitize_path(p: &str) -> Result<PathBuf, String> {
         if comp == ".." {
             return Err(format!("unsafe archive path: {}", p));
         }
+        if comp.ends_with('.') || comp.ends_with(' ') {
+            return Err(format!("unsafe archive path (trailing dot/space): {}", p));
+        }
+        let stem = comp.split('.').next().unwrap_or("").to_ascii_uppercase();
+        const RESERVED: [&str; 22] = [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ];
+        if RESERVED.contains(&stem.as_str()) {
+            return Err(format!("unsafe archive path (reserved device name): {}", p));
+        }
         out.push(comp);
     }
     if out.as_os_str().is_empty() {

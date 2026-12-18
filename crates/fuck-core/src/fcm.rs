@@ -523,7 +523,7 @@ impl Predictor {
                 if entry > 0 {
                     let cand = (entry - 1) as usize;
                     if cand < pos {
-                        // verify and measure how many bytes match backwards (up to 16)
+                        // verify at least 4 bytes match backwards
                         let mut k = 0usize;
                         while k < 4 && k < cand && self.buf[cand - 1 - k] == self.buf[pos - 1 - k] {
                             k += 1;
@@ -661,7 +661,8 @@ impl Predictor {
                 8 => self.tb.ts1[idx] = ns,
                 9 => self.tb.ts2[idx] = ns,
                 10 => self.tb.ts3[idx] = ns,
-                _ => self.tb.ts4[idx] = ns,
+                11 => self.tb.ts4[idx] = ns,
+                _ => unreachable!("model index out of range"),
             }
         }
         // match model statemap
@@ -691,6 +692,7 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(data.len() as u64).to_le_bytes());
     let mut enc = Encoder::new();
     let mut pred = Predictor::new();
+    pred.buf.reserve(data.len());
     pred.byte_start();
     for &byte in data {
         let mut c0: u32 = 1;
@@ -719,6 +721,7 @@ pub fn decompress(comp: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
     let mut out: Vec<u8> = Vec::with_capacity(raw_len.min(64 << 20));
     let mut dec = Decoder::new(&comp[8..])?;
     let mut pred = Predictor::new();
+    pred.buf.reserve(raw_len);
     pred.byte_start();
     while out.len() < raw_len {
         let mut c0: u32 = 1;

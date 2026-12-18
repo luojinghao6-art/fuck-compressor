@@ -225,6 +225,10 @@ fn parse_tar(data: &[u8]) -> Result<Vec<TarItem>, String> {
     Ok(out)
 }
 
+pub fn tar_list_bytes(data: &[u8]) -> Result<Vec<TarItem>, String> {
+    parse_tar(data)
+}
+
 pub fn tar_list(path: &std::path::Path) -> Result<Vec<TarItem>, String> {
     let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
     parse_tar(&data)

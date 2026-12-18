@@ -7,7 +7,7 @@ Rust 自研压缩引擎 + `.fuck` 原生容器 + zip / tar / tar.gz 兼容读写
 - **FCM（主力，默认 size 策略）**：自研 bit-level 上下文混合 codec（`crates/fuck-core/src/fcm.rs`，全定点整数、跨平台逐位一致）。
   - 字节边界上下文（12 路）：order 0/1/2/3/4/6/8 哈希上下文 + word 模型 + 4 个稀疏上下文（(-2,-4)、(-1,-3)、(-1,-4)、(-2,-3,-5)）+ match 模型（8 字节哈希、4 字节回验、长度桶）
   - 每 bit：256 状态非平稳 bit-history 表 → 每模型独立 StateMap（22-bit 概率+计数）→ stretch → logistic mixer（32 组：bitpos × match 状态）→ 2 级 APM/SSE → 12-bit 二进制算术编码
-  - 内存：表约 46 MB + 历史缓冲（=输入大小）；速度约 0.6–1.0 MB/s（压/解相近，视机器负载）
+  - 内存：每实例约 50 MB 固定表（46 MB 上下文/匹配表 + 约 4.3 MB APM2）+ 历史缓冲（=输入大小）；速度约 0.4–0.6 MB/s（单线程，随机器负载波动）
 - **BCJ 预处理**：自研可逆 x86/x64 near-call/jmp 地址归一化滤波器（`bcj.rs`），对 PE/ELF x86 可执行文件按文件自动启用，记录在索引条目的 filter 字段；实测 3 个 System32 exe 省 0.4–3.6%。
 - **LZC**：自研 LZ77（hash-chain + lazy）+ 自适应二进制 range coder。`fast` / `lzc` 策略使用。
 - **DEFLATE**：自研 RFC1951 编码器（动态/固定 Huffman + stored，package-merge 长度受限 Huffman）+ 解码器，用于 zip / tar.gz 兼容。
@@ -78,10 +78,12 @@ python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 
 ## 已知限制（v0.3）
 
-- 内存：整包读入内存、固实流与 entries 各一份；FCM 表约 46MB + 历史缓冲；压缩峰值约 50MB + 3×输入。
-- 速度：FCM 约 0.6–1.0 MB/s；12 路模型比 v2 的 7 路慢约 1.5 倍。
+- 内存：整包读入内存；实测 5MB 文本压缩峰值 ~74MB；20MB 文本压缩峰值 ~132MB（LZC-9 候选的 prev 表 4×输入主导）、解压 ~107MB；1GB 输入约 4–6GB 峰值。
+- 速度：FCM 约 0.4–0.6 MB/s（3MB 语料独立运行约 4.4–7.2s，视负载）；12 路模型比 v2 的 7 路慢约 1.5 倍。
 - BCJ 只对 x86/x64 PE/ELF 文件生效（ARM64、RISC-V 未做）；对无法归类为 exe 的裸二进制流不生效。
-- 小归档（~100KB 以下）`.fuck` 固定头+索引约 1.4KB，FCM 收益小。
+- 小归档：`.fuck` 固定头 286B + 索引约 80B/条目（单文件约 360–400B），条目多时索引随之增长；~100KB 以下 FCM 收益有限。
+- 固实流整条共用一个 codec：混合目录里夹着不可压随机大文件时，FCM 会把它撑大一点（单文件时能正确回退 store）。
+- BCJ 对所有原生 x86/x64 PE/ELF 生效，跳过 .NET IL-only 程序集；对个别 DLL 仍有 ±1% 的小幅负收益。
 - zip 不支持 zip64 / 加密 / 非 store-deflate 方法；tar.gz 仅 ustar 写（读支持 PAX path / GNU 长名）。
 - 加密仅 .fuck 密码模式；X25519 公钥模式未做。
 - 可移植性（Linux/Android/iOS 迁移前要改）：Windows 本地时区 FFI、路径碰撞检查硬编码 `\`、FCM 固定 46MB 表不适合低内存手机、32 位截断点、非 UTF-8 文件名。
@@ -92,3 +94,6 @@ python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 - v0.3.0：FCM 加 order-8 + 4 个稀疏上下文（二进制 -4.3%，文本 -0.5~1%）；新增自研 x86 BCJ 预处理（按文件自动检测，索引入 filter 字段，格式 version=2）；旧版存档明确报错。
 - v0.2.0：新增自研 FCM；size 取 LZC/FCM 较小者；新增 lzc 策略。
 - v0.1.0：LZC + `.fuck` v1 容器 + zip/tar/tar.gz + CLI。
+
+## v0.3.0 第三轮 QA
+见 `docs/qa-report-round3-2026-12-18.md`（15 agent：BCJ 正确性、FCM 往返 464 组、fuzz 1917 次调用 0 异常、基准逐字节复现、二进制目录赢 360 .7z 4.5%）。

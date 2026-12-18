@@ -357,16 +357,26 @@ pub fn zip_extract(path: &Path, outdir: &Path) -> Result<usize, String> {
     let z = zip_open(path)?;
     let names: Vec<&str> = z.items.iter().map(|i| i.name.as_str()).collect();
     let rels = validate_extract_paths(&names)?;
+    // pass 1: decode and verify every entry (crc/size/method) before touching the filesystem
+    let mut payloads: Vec<Option<Vec<u8>>> = Vec::with_capacity(z.items.len());
+    for it in &z.items {
+        if it.is_dir {
+            payloads.push(None);
+        } else {
+            payloads.push(Some(z.entry_bytes(it)?));
+        }
+    }
+    // pass 2: write
     fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
     let mut files = 0usize;
-    for (it, rel) in z.items.iter().zip(rels.iter()) {
+    for ((it, rel), payload) in z.items.iter().zip(rels.iter()).zip(payloads.into_iter()) {
         let dest = outdir.join(rel);
         if it.is_dir {
             fs::create_dir_all(&dest)
                 .map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
             continue;
         }
-        let bytes = z.entry_bytes(it)?;
+        let bytes = payload.unwrap();
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
