@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use fuck_core::format::{codec_name, fuck_info};
 use fuck_core::{compress, detect_format, extract, list, Format, Strategy};
 
-const VERSION: &str = "0.3.0";
+const VERSION: &str = "0.4.0";
 
 fn help() -> String {
     format!(
@@ -278,14 +278,24 @@ fn cmd_info(a: &Args) -> Result<(), String> {
             info.index_comp_len,
             info.index_raw_len
         );
-        println!(
-            "  数据: codec={} 压缩后 {} B / 原始 {} B (落盘 {} B, 块大小 {} B)",
-            codec_name(info.payload_codec),
-            info.payload_comp_len,
-            info.payload_raw_len,
-            info.payload_stored_len,
-            info.chunk_size
-        );
+        if info.encrypted {
+            println!(
+                "  数据: codec={} 压缩后 {} B / 原始 {} B (落盘 {} B, 块大小 {} B)",
+                codec_name(info.payload_codec),
+                info.payload_comp_len,
+                info.payload_raw_len,
+                info.payload_stored_len,
+                info.chunk_size
+            );
+        } else {
+            println!(
+                "  数据: codec={} 压缩后 {} B / 原始 {} B (未加密, 落盘 {} B)",
+                codec_name(info.payload_codec),
+                info.payload_comp_len,
+                info.payload_raw_len,
+                info.payload_stored_len
+            );
+        }
     } else {
         println!("（兼容格式，用 fuck t 查看内容）");
     }

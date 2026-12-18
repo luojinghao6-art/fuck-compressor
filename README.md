@@ -1,4 +1,4 @@
-# Fuck压缩 (fuck) v0.3.0 — Windows 版
+# Fuck压缩 (fuck) v0.4.0 — Windows 版
 
 Rust 自研压缩引擎 + `.fuck` 原生容器 + zip / tar / tar.gz 兼容读写。
 
@@ -14,19 +14,21 @@ Rust 自研压缩引擎 + `.fuck` 原生容器 + zip / tar / tar.gz 兼容读写
 - **gzip / CRC32 / SHA-256 / HMAC**：自研。加密用 RustCrypto `chacha20poly1305` + `argon2` + `getrandom` + `zeroize`（仅 4 个直接依赖，全部 MIT/Apache/BSD）。
 - **ZIP / tar**：自研容器读写（读支持 PAX path / GNU LongLink / Info-ZIP 0x7075 Unicode 文件名）。
 
-## `.fuck` 格式（v0.3：version=2，头 286 字节）
+## `.fuck` 格式（v0.4：version=3，头 286 字节，分段 payload）
 
 ```
-[286B 头] magic "FUCK" | ver=2 | flags | cipher | kdf(m,t,p) | salt[16] | wrap_nonce[24]
+[286B 头] magic "FUCK" | ver=3 | flags | cipher | kdf(m,t,p) | salt[16] | wrap_nonce[24]
           | wrapped_dek[48] | nonce_prefix[8] | archive_id[16]
           | index_codec + index_comp_len + index_raw_len + index_stored_len + index_comp_sha[32]
           | payload_codec + payload_comp_len + payload_raw_len + payload_stored_len + payload_comp_sha[32]
           | chunk_size | sha256(前 254B)
 [index]   索引（lzc/store 压缩；条目含 filter 字节；有密码时 XChaCha20-Poly1305 加密，隐藏文件名）
-[payload] 固实流（按扩展名排序拼接全部文件；x86 exe 先过 BCJ）→ FCM / LZC / store 压缩 → 分 1MiB 块 AEAD 加密（有密码时）
+[payload] 固实流（按扩展名排序拼接全部文件；x86 x64 PE/ELF 先过 BCJ；.NET IL-only 跳过）
+          → 按文件边界分段（不可压文件单独成 store 段；可压段 min(FCM, LZC-9)）
+          → 段表 [u32 n][codec,raw_len,comp_len]*n 置于压缩数据前 → 分 1MiB 块 AEAD 加密（有密码时）
 ```
 
-- codec id：0=store，1=lzc，2=deflate，3=fcm；filter：0=none，1=x86 BCJ。
+- codec id：0=store，1=lzc，2=deflate，3=fcm，4=mixed（payload 分段）；filter：0=none，1=x86 BCJ。
 - 密码模式：Argon2id(64MiB, t=3, p=1) → KEK；随机 DEK 被 KEK 包裹（随机 24B wrap nonce）；索引/载荷各用 DEK 的 HMAC 派生子密钥。
 - 每块 nonce = prefix(8)+块号(8)+0(8)；AAD = sha256(头 body) || kind || 块号 || 总块数；未加密头内未用字段须为规范 0。
 - 解压校验：头 sha256、AEAD tag、索引/载荷压缩数据 sha256、每文件 CRC32 + SHA-256（对解 filter 后的原始数据）。
@@ -52,17 +54,17 @@ fuck --version | -V | -h | --help
   以 '-' 开头的文件名用 ./-name 或放在 -- 之后
 ```
 
-## 基准（3MB 语料，`.fuck` 输出含头/索引；v0.3.0 实测）
+## 基准（3MB 语料，`.fuck` 输出含头/索引；v0.4.0 实测）
 
 | 语料 | v1 LZC | v2 FCM | **v3 FCM** | 360 .7z (≈7z -mx5) | 360 .zip | xz -9e | v3/360.7z | v3/xz |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| A 源码混合 3,011,416B | 592,383 | 440,771 | **436,571** | 531,199 | 713,234 | 522,500 | 82.2% | 83.6% |
-| B 英文文本 3,001,976B | 793,994 | 566,967 | **564,157** | 705,387 | 828,343 | 701,028 | 80.0% | 80.5% |
-| C 二进制混合 2,999,328B | 1,241,384 | 1,099,926 | **1,052,631** | 1,114,090 | 1,274,762 | 1,110,024 | 94.5% | 94.8% |
-| D1 中文 UTF-8 3,128,146B | 985,816 | 723,275 | **717,469** | 857,743 | 1,099,027 | 855,512 | 83.6% | 83.9% |
-| D2 中文 GBK 2,421,730B | 919,568 | 735,798 | **729,404** | 828,689 | 1,037,429 | 827,492 | 88.0% | 88.1% |
+| A 源码混合 3,011,416B | 592,383 | 440,771 | **436,592** | 531,199 | 713,234 | 522,500 | 82.2% | 83.6% |
+| B 英文文本 3,001,976B | 793,994 | 566,967 | **564,178** | 705,387 | 828,343 | 701,028 | 80.0% | 80.5% |
+| C 二进制混合 2,999,328B | 1,241,384 | 1,099,926 | **1,052,652** | 1,114,090 | 1,274,762 | 1,110,024 | 94.5% | 94.8% |
+| D1 中文 UTF-8 3,128,146B | 985,816 | 723,275 | **717,490** | 857,743 | 1,099,027 | 855,512 | 83.7% | 83.9% |
+| D2 中文 GBK 2,421,730B | 919,568 | 735,798 | **729,425** | 828,689 | 1,037,429 | 827,492 | 88.0% | 88.1% |
 
-- 二进制：C 语料（300KB 随机+3 个 System32 exe+680KB 低熵记录）v3 比 v2 小 4.3%。若是真实目录（exe 为独立文件走 BCJ）：`.fuck` 1,040,839 B vs 360 .7z 1,087,916 B = **95.7%**（省 4.3%）。
+- 二进制：C 语料（300KB 随机+3 个 System32 exe+680KB 低熵记录）比 v2 小 4.3%。若是真实目录（exe 为独立文件走 BCJ + 随机文件走 store 段）：v0.4 `.fuck` **1,019,220 B** vs 360 .7z 1,087,916 B = **93.7%**（省 6.3%）；分段明细：记录文件 FCM 17KB、随机文件 store 300KB、3 个 exe FCM 701KB。
 - 文本/源码：比 360压缩（7z -mx5 内核）小 12–20%，比 xz -9e 小 12–20%；二进制为 xz 的 94.8%。
 - 详细数据与说明：`docs/v2-fcm-benchmark.md`、`docs/v3-binary-benchmark.md`、`docs/qa-report-round2-2026-12-18.md`。
 
@@ -76,13 +78,13 @@ python scripts/cross_check.py D:/claude/fuck/target/release/fuck.exe
 python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 ```
 
-## 已知限制（v0.3）
+## 已知限制（v0.4）
 
 - 内存：整包读入内存；实测 5MB 文本压缩峰值 ~74MB；20MB 文本压缩峰值 ~132MB（LZC-9 候选的 prev 表 4×输入主导）、解压 ~107MB；1GB 输入约 4–6GB 峰值。
 - 速度：FCM 约 0.4–0.6 MB/s（3MB 语料独立运行约 4.4–7.2s，视负载）；12 路模型比 v2 的 7 路慢约 1.5 倍。
 - BCJ 只对 x86/x64 PE/ELF 文件生效（ARM64、RISC-V 未做）；对无法归类为 exe 的裸二进制流不生效。
 - 小归档：`.fuck` 固定头 286B + 索引约 80B/条目（单文件约 360–400B），条目多时索引随之增长；~100KB 以下 FCM 收益有限。
-- 固实流整条共用一个 codec：混合目录里夹着不可压随机大文件时，FCM 会把它撑大一点（单文件时能正确回退 store）。
+- 分段按文件边界：一个文件内部若前半随机后半文本（如单文件语料 C），仍是同一段走 FCM；仅当不可压数据是独立文件时才单独 store。
 - BCJ 对所有原生 x86/x64 PE/ELF 生效，跳过 .NET IL-only 程序集；对个别 DLL 仍有 ±1% 的小幅负收益。
 - zip 不支持 zip64 / 加密 / 非 store-deflate 方法；tar.gz 仅 ustar 写（读支持 PAX path / GNU 长名）。
 - 加密仅 .fuck 密码模式；X25519 公钥模式未做。
@@ -91,6 +93,7 @@ python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 - v0.1.0 / v0.2.x 旧 `.fuck` 存档均不兼容。
 
 ## 变更记录
+- v0.4.0：payload 分段（version=3，payload_codec=4 mixed）：按文件边界识别不可压文件单独 store 段，可压段各自选 min(FCM, LZC-9)；二进制目录 95.7%→93.7%（比 v0.3 省 2.1%）；旧 version=2 存档明确提示不兼容；mixed_incompressible_segments 回归测试。
 - v0.3.0：FCM 加 order-8 + 4 个稀疏上下文（二进制 -4.3%，文本 -0.5~1%）；新增自研 x86 BCJ 预处理（按文件自动检测，索引入 filter 字段，格式 version=2）；旧版存档明确报错。
 - v0.2.0：新增自研 FCM；size 取 LZC/FCM 较小者；新增 lzc 策略。
 - v0.1.0：LZC + `.fuck` v1 容器 + zip/tar/tar.gz + CLI。

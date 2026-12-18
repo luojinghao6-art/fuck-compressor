@@ -17,7 +17,7 @@ use crate::fcm;
 use crate::lzc;
 
 pub const MAGIC: [u8; 4] = *b"FUCK";
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 const BODY_LEN: usize = 254;
 pub const HEADER_LEN: usize = BODY_LEN + 32; // 286
 
@@ -25,6 +25,7 @@ pub const CODEC_STORE: u8 = 0;
 pub const CODEC_LZC: u8 = 1;
 pub const CODEC_DEFLATE: u8 = 2;
 pub const CODEC_FCM: u8 = 3;
+pub const CODEC_MIXED: u8 = 4; // payload is a sequence of independently compressed segments
 
 const FLAG_ENCRYPTED: u8 = 1;
 
@@ -42,6 +43,7 @@ pub fn codec_name(c: u8) -> &'static str {
         CODEC_LZC => "lzc",
         CODEC_DEFLATE => "deflate",
         CODEC_FCM => "fcm",
+        CODEC_MIXED => "mixed",
         _ => "unknown",
     }
 }
@@ -228,6 +230,12 @@ impl HeaderRaw {
                         .to_string(),
                 );
             }
+            if data[4] == 2 {
+                return Err(
+                    "fuck: v0.3.x 旧格式存档不兼容 (version 2, 单段 payload)，请用旧版程序解压或重新压缩"
+                        .to_string(),
+                );
+            }
             return Err(format!("fuck: unsupported version {}", data[4]));
         }
         let body = &data[..BODY_LEN];
@@ -372,8 +380,11 @@ impl HeaderRaw {
         if encrypted && (self.chunk_size < MIN_CHUNK || self.chunk_size > MAX_CHUNK) {
             return Err("fuck: bad chunk size in header".into());
         }
-        if self.index_codec > CODEC_FCM || self.payload_codec > CODEC_FCM {
-            return Err("fuck: unknown codec id in header".into());
+        if self.index_codec > CODEC_FCM {
+            return Err("fuck: unknown index codec id in header".into());
+        }
+        if self.payload_codec != CODEC_MIXED {
+            return Err("fuck: unsupported payload codec id in header".into());
         }
         if self.index_raw_len > MAX_RAW_ABS || self.payload_raw_len > MAX_RAW_ABS {
             return Err("fuck: declared raw size too large".into());
@@ -436,57 +447,148 @@ fn decompress_codec(codec: u8, comp: &[u8], raw_len: u64) -> Result<Vec<u8>, Str
     }
 }
 
-/// Quick compressibility probe: if a sample doesn't shrink at all, store the whole stream.
-/// For large streams samples start / middle / end (non-overlapping, 256 KiB each).
-fn looks_incompressible(stream: &[u8]) -> bool {
-    if stream.len() < 4096 {
+/// Probe a single file: if a sample doesn't shrink at all, classify it as incompressible (raw).
+fn file_incompressible(data: &[u8]) -> bool {
+    if data.len() < 32 * 1024 {
         return false;
     }
     const SEG: usize = 256 << 10;
-    if stream.len() <= 3 * SEG {
-        let c = lzc::compress(stream, 1);
-        return c.len() >= stream.len() * 995 / 1000;
-    }
-    let mid = stream.len() / 2 - SEG / 2;
-    let mut sample = Vec::with_capacity(3 * SEG);
-    sample.extend_from_slice(&stream[..SEG]);
-    sample.extend_from_slice(&stream[mid..mid + SEG]);
-    sample.extend_from_slice(&stream[stream.len() - SEG..]);
-    let c = lzc::compress(&sample, 1);
-    c.len() >= sample.len() * 995 / 1000
+    let sample: Vec<u8>;
+    let probe: &[u8] = if data.len() <= 3 * SEG {
+        data
+    } else {
+        let mid = data.len() / 2 - SEG / 2;
+        sample = [&data[..SEG], &data[mid..mid + SEG], &data[data.len() - SEG..]].concat();
+        &sample
+    };
+    let c = lzc::compress(probe, 1);
+    c.len() >= probe.len() * 995 / 1000
 }
 
-fn compress_solid(stream: &[u8], strategy: Strategy, level_override: Option<u32>) -> (u8, Vec<u8>) {
-    match strategy {
-        Strategy::Store => (CODEC_STORE, stream.to_vec()),
-        Strategy::Size => {
-            if looks_incompressible(stream) {
-                return (CODEC_STORE, stream.to_vec());
+fn looks_incompressible(data: &[u8]) -> bool {
+    if data.len() < 4096 {
+        return false;
+    }
+    const SEG: usize = 256 << 10;
+    let sample: Vec<u8>;
+    let probe: &[u8] = if data.len() <= 3 * SEG {
+        data
+    } else {
+        let mid = data.len() / 2 - SEG / 2;
+        sample = [&data[..SEG], &data[mid..mid + SEG], &data[data.len() - SEG..]].concat();
+        &sample
+    };
+    let c = lzc::compress(probe, 1);
+    c.len() >= probe.len() * 995 / 1000
+}
+
+struct Segment {
+    start: usize,
+    end: usize,
+    raw: bool,
+}
+
+/// Partition the solid stream into segments aligned to file boundaries.
+/// Consecutive incompressible files form raw (stored) segments; the rest are compressible.
+fn build_segments(entries: &[Entry], solid: &[u8]) -> Vec<Segment> {
+    let solid_len = solid.len();
+    let mut files: Vec<(u64, u64)> = entries
+        .iter()
+        .filter(|e| !e.is_dir && e.size > 0)
+        .map(|e| (e.stream_offset, e.size))
+        .collect();
+    files.sort();
+    // verify the files tile the solid stream exactly
+    let mut expected = 0u64;
+    let mut ok = true;
+    for &(off, size) in &files {
+        if off != expected {
+            ok = false;
+            break;
+        }
+        expected = match expected.checked_add(size) {
+            Some(v) => v,
+            None => {
+                ok = false;
+                break;
             }
-            // size strategy ignores -l: always uses LZC level 9 as the fallback candidate.
-            // Run FCM first (its tables are dropped when compress() returns), then LZC, so peak
-            // memory is max(FCM, LZC) instead of the sum. FCM is skipped above 1 GiB (its
-            // decompression budget cap), leaving LZC as the result.
+        };
+    }
+    if !ok || expected != solid_len as u64 {
+        // fallback: one compressible segment (should not happen for archives built by build_solid_stream)
+        return if solid_len == 0 {
+            Vec::new()
+        } else {
+            vec![Segment { start: 0, end: solid_len, raw: false }]
+        };
+    }
+    // group consecutive files by class, then split oversized groups
+    let mut groups: Vec<Segment> = Vec::new();
+    for &(off, size) in &files {
+        let start = off as usize;
+        let end = start + size as usize;
+        let raw = file_incompressible(&solid[start..end]);
+        if let Some(last) = groups.last_mut() {
+            let limit = if raw { 64 << 20 } else { 16 << 20 };
+            if last.raw == raw && end - last.start <= limit {
+                last.end = end;
+                continue;
+            }
+        }
+        groups.push(Segment { start, end, raw });
+    }
+    // split oversized single-file segments
+    let mut out = Vec::with_capacity(groups.len());
+    for g in groups {
+        let limit = if g.raw { 64 << 20 } else { 16 << 20 };
+        let mut p = g.start;
+        while p < g.end {
+            let q = (p + limit).min(g.end);
+            out.push(Segment { start: p, end: q, raw: g.raw });
+            p = q;
+        }
+    }
+    out
+}
+
+/// Compress one segment with the requested strategy; returns (codec, compressed bytes).
+fn compress_segment(
+    data: &[u8],
+    raw_class: bool,
+    strategy: Strategy,
+    level_override: Option<u32>,
+) -> (u8, Vec<u8>) {
+    if data.is_empty() || raw_class || strategy == Strategy::Store {
+        return (CODEC_STORE, data.to_vec());
+    }
+    match strategy {
+        Strategy::Store => (CODEC_STORE, data.to_vec()),
+        Strategy::Size => {
+            if looks_incompressible(data) {
+                return (CODEC_STORE, data.to_vec());
+            }
+            // FCM first (its tables are dropped when compress() returns), then LZC-9.
+            // size strategy ignores -l; FCM skipped above 1 GiB (its decompression budget cap).
             let _ = level_override;
-            let fc = if (stream.len() as u64) <= (1u64 << 30) {
-                Some(fcm::compress(stream))
+            let fc = if (data.len() as u64) <= (1u64 << 30) {
+                Some(fcm::compress(data))
             } else {
                 None
             };
-            let lz = lzc::compress(stream, 9);
+            let lz = lzc::compress(data, 9);
             let best = match fc {
                 Some(fc) if fc.len() <= lz.len() => (CODEC_FCM, fc),
                 _ => (CODEC_LZC, lz),
             };
-            if best.1.len() < stream.len() {
+            if best.1.len() < data.len() {
                 best
             } else {
-                (CODEC_STORE, stream.to_vec())
+                (CODEC_STORE, data.to_vec())
             }
         }
         Strategy::Fast | Strategy::Lzc => {
-            if looks_incompressible(stream) {
-                return (CODEC_STORE, stream.to_vec());
+            if looks_incompressible(data) {
+                return (CODEC_STORE, data.to_vec());
             }
             let level = level_override
                 .unwrap_or(match strategy {
@@ -494,14 +596,118 @@ fn compress_solid(stream: &[u8], strategy: Strategy, level_override: Option<u32>
                     _ => 9,
                 })
                 .clamp(1, 9);
-            let c = lzc::compress(stream, level);
-            if c.len() < stream.len() {
+            let c = lzc::compress(data, level);
+            if c.len() < data.len() {
                 (CODEC_LZC, c)
             } else {
-                (CODEC_STORE, stream.to_vec())
+                (CODEC_STORE, data.to_vec())
             }
         }
     }
+}
+
+/// Compress the solid stream into the v3 segmented payload blob:
+/// [u32 seg_count] then per segment [codec u8, raw_len u64, comp_len u64] then concatenated data.
+fn compress_segmented(
+    entries: &[Entry],
+    solid: &[u8],
+    strategy: Strategy,
+    level_override: Option<u32>,
+) -> Vec<u8> {
+    let segs = build_segments(entries, solid);
+    let mut table: Vec<u8> = Vec::with_capacity(4 + segs.len() * 17);
+    let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(segs.len());
+    table.extend_from_slice(&(segs.len() as u32).to_le_bytes());
+    for seg in &segs {
+        let data = &solid[seg.start..seg.end];
+        let (codec, comp) = compress_segment(data, seg.raw, strategy, level_override);
+        table.push(codec);
+        table.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        table.extend_from_slice(&(comp.len() as u64).to_le_bytes());
+        blobs.push(comp);
+    }
+    let total: usize = table.len() + blobs.iter().map(|b| b.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&table);
+    for b in blobs {
+        out.extend_from_slice(&b);
+    }
+    out
+}
+
+/// Parse and decompress the v3 segmented payload blob into the full solid stream.
+fn decompress_segmented(comp: &[u8], expected_raw: u64) -> Result<Vec<u8>, String> {
+    if comp.len() < 4 {
+        return Err("fuck: payload table truncated".into());
+    }
+    let n = u32::from_le_bytes(comp[0..4].try_into().unwrap()) as usize;
+    if n > 1_000_000 {
+        return Err("fuck: too many payload segments".into());
+    }
+    let table_len = 4usize
+        .checked_add(
+            n.checked_mul(17)
+                .ok_or_else(|| "fuck: segment table overflow".to_string())?,
+        )
+        .ok_or_else(|| "fuck: segment table overflow".to_string())?;
+    if table_len > comp.len() {
+        return Err("fuck: payload table truncated".into());
+    }
+    let mut table: Vec<(u8, u64, u64)> = Vec::with_capacity(n);
+    let mut sum_raw: u64 = 0;
+    let mut sum_comp: u64 = 0;
+    let mut tp = 4usize;
+    for _ in 0..n {
+        let codec = comp[tp];
+        let raw_len = u64::from_le_bytes(comp[tp + 1..tp + 9].try_into().unwrap());
+        let comp_len = u64::from_le_bytes(comp[tp + 9..tp + 17].try_into().unwrap());
+        tp += 17;
+        if codec > CODEC_FCM {
+            return Err(format!("fuck: unknown segment codec {}", codec));
+        }
+        sum_raw = sum_raw
+            .checked_add(raw_len)
+            .ok_or_else(|| "fuck: raw length overflow".to_string())?;
+        sum_comp = sum_comp
+            .checked_add(comp_len)
+            .ok_or_else(|| "fuck: compressed length overflow".to_string())?;
+        table.push((codec, raw_len, comp_len));
+    }
+    if sum_raw != expected_raw {
+        return Err("fuck: segment raw lengths do not match header".into());
+    }
+    if (table_len as u64)
+        .checked_add(sum_comp)
+        .map(|v| v != comp.len() as u64)
+        .unwrap_or(true)
+    {
+        return Err("fuck: segment compressed lengths do not match payload".into());
+    }
+    if expected_raw > MAX_RAW_ABS {
+        return Err("fuck: declared raw size too large".into());
+    }
+    let mut out: Vec<u8> = Vec::with_capacity((expected_raw as usize).min(256 << 20));
+    let mut p = table_len;
+    for (codec, raw_len, comp_len) in table {
+        let clen = usize::try_from(comp_len).map_err(|_| "fuck: segment too large".to_string())?;
+        let end = p
+            .checked_add(clen)
+            .ok_or_else(|| "fuck: segment offset overflow".to_string())?;
+        if end > comp.len() {
+            return Err("fuck: segment data truncated".into());
+        }
+        let piece = &comp[p..end];
+        let d = decompress_codec(codec, piece, raw_len)?;
+        if d.len() as u64 != raw_len {
+            return Err("fuck: segment raw length mismatch".into());
+        }
+        out.extend_from_slice(&d);
+        p = end;
+    }
+    if out.len() as u64 != expected_raw {
+        return Err("fuck: payload raw length mismatch".into());
+    }
+    Ok(out)
 }
 
 fn make_aad(body_hash: &[u8; 32], kind: &[u8; 3], idx: u64, total: u64) -> Vec<u8> {
@@ -526,7 +732,8 @@ pub fn write_fuck(
     opts: &FuckOptions,
     solid_stream: &[u8],
 ) -> Result<WriteResult, String> {
-    let (payload_codec, payload_comp) = compress_solid(solid_stream, opts.strategy, opts.level);
+    let payload_codec = CODEC_MIXED;
+    let payload_comp = compress_segmented(entries, solid_stream, opts.strategy, opts.level);
     let index_raw = encode_index(entries);
     let idx_lzc = lzc::compress(&index_raw, 9);
     let (index_codec, index_comp) = if idx_lzc.len() < index_raw.len() {
@@ -754,7 +961,6 @@ impl Parsed {
             let chunk_size = self.hdr.chunk_size as usize;
             let comp_len = self.hdr.payload_comp_len as usize;
             let total_chunks = chunk_count(comp_len as u64, self.hdr.chunk_size) as usize;
-            check_codec_budget(self.hdr.payload_codec, comp_len as u64, self.hdr.payload_raw_len)?;
             let mut out = Vec::with_capacity(comp_len.min(256 << 20));
             let mut pos = 0usize;
             for i in 0..total_chunks {
@@ -786,10 +992,7 @@ impl Parsed {
         {
             return Err("fuck: payload integrity check failed".into());
         }
-        let raw = decompress_codec(self.hdr.payload_codec, &comp, self.hdr.payload_raw_len)?;
-        if raw.len() as u64 != self.hdr.payload_raw_len {
-            return Err("fuck: payload raw length mismatch".into());
-        }
+        let raw = decompress_segmented(&comp, self.hdr.payload_raw_len)?;
         Ok(raw)
     }
 }
@@ -1030,6 +1233,74 @@ mod tests {
     #[test]
     fn encrypted() {
         roundtrip("enc", Some("hunter2"), Strategy::Size);
+    }
+
+    #[test]
+    fn mixed_incompressible_segments() {
+        // text file + incompressible pseudo-random file => raw segment stored, text compressed
+        let dir = tmpdir("segmix");
+        let mut v = vec![
+            Entry {
+                path: "a_text.txt".into(),
+                is_dir: false,
+                mtime: 1,
+                size: 0,
+                crc32: 0,
+                sha256: [0u8; 32],
+                stream_offset: 0,
+                filter: 0,
+                data: b"the quick brown fox jumps over the lazy dog. ".repeat(4000),
+            },
+            Entry {
+                path: "b_rand.bin".into(),
+                is_dir: false,
+                mtime: 1,
+                size: 0,
+                crc32: 0,
+                sha256: [0u8; 32],
+                stream_offset: 0,
+                filter: 0,
+                data: {
+                    let mut x = 0x9E37_79B9u32;
+                    (0..150_000)
+                        .map(|_| {
+                            x ^= x << 13;
+                            x ^= x >> 17;
+                            x ^= x << 5;
+                            (x & 0xFF) as u8
+                        })
+                        .collect()
+                },
+            },
+        ];
+        for e in v.iter_mut() {
+            e.size = e.data.len() as u64;
+            e.crc32 = crc32(&e.data);
+            e.sha256 = sha256(&e.data);
+        }
+        let stream = crate::archive::build_solid_stream(&mut v);
+        let out = dir.join("m.fuck");
+        let opts = FuckOptions::default();
+        write_fuck(&out, &mut v, &opts, &stream).unwrap();
+        let ex = dir.join("out");
+        extract_fuck(&out, &ex, None).unwrap();
+        assert_eq!(fs::read(ex.join("a_text.txt")).unwrap(), v[0].data);
+        assert_eq!(fs::read(ex.join("b_rand.bin")).unwrap(), v[1].data);
+        // verify the random file landed in a store segment
+        let data = fs::read(&out).unwrap();
+        let idx_stored = u64::from_le_bytes(data[149..157].try_into().unwrap()) as usize;
+        let pstart = HEADER_LEN + idx_stored;
+        let blob = &data[pstart..];
+        let n = u32::from_le_bytes(blob[0..4].try_into().unwrap()) as usize;
+        let mut saw_store = false;
+        for i in 0..n {
+            let codec = blob[4 + i * 17];
+            if codec == CODEC_STORE {
+                saw_store = true;
+            }
+        }
+        assert!(saw_store, "expected a raw/store segment for the random file");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
