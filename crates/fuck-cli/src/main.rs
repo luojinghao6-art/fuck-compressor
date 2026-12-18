@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use fuck_core::format::{codec_name, fuck_info};
 use fuck_core::{compress, detect_format, extract, list, Format, Strategy};
 
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.3.0";
 
 fn help() -> String {
     format!(

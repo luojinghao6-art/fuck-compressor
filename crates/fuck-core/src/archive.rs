@@ -15,6 +15,7 @@ pub struct Entry {
     pub crc32: u32,
     pub sha256: [u8; 32],
     pub stream_offset: u64, // offset inside the uncompressed solid stream
+    pub filter: u8,         // pre-compression filter applied to data (bcj::FILTER_*)
     pub data: Vec<u8>,      // file contents (empty for dirs)
 }
 
@@ -45,6 +46,7 @@ fn collect_dir(dir: &Path, arc_prefix: &str, out: &mut Vec<Entry>) -> Result<(),
         crc32: 0,
         sha256: [0u8; 32],
         stream_offset: 0,
+        filter: 0,
         data: Vec::new(),
     });
     let mut items: Vec<PathBuf> = fs::read_dir(dir)
@@ -71,6 +73,7 @@ fn collect_dir(dir: &Path, arc_prefix: &str, out: &mut Vec<Entry>) -> Result<(),
                 crc32: crc32(&data),
                 sha256: sha256(&data),
                 stream_offset: 0,
+                filter: 0,
                 data,
             });
         }
@@ -115,6 +118,7 @@ pub fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<Entry>, String> {
                 crc32: crc32(&data),
                 sha256: sha256(&data),
                 stream_offset: 0,
+                filter: 0,
                 data,
             });
         } else {
@@ -171,6 +175,7 @@ pub fn encode_index(entries: &[Entry]) -> Vec<u8> {
         out.extend_from_slice(&e.size.to_le_bytes());
         out.extend_from_slice(&e.mtime.to_le_bytes());
         out.extend_from_slice(&e.stream_offset.to_le_bytes());
+        out.push(e.filter);
         out.extend_from_slice(&e.crc32.to_le_bytes());
         out.extend_from_slice(&e.sha256);
     }
@@ -203,6 +208,10 @@ pub fn decode_index(data: &[u8]) -> Result<Vec<Entry>, String> {
         let size = u64::from_le_bytes(take(data, &mut pos, 8)?.try_into().unwrap());
         let mtime = u64::from_le_bytes(take(data, &mut pos, 8)?.try_into().unwrap());
         let stream_offset = u64::from_le_bytes(take(data, &mut pos, 8)?.try_into().unwrap());
+        let filter = take(data, &mut pos, 1)?[0];
+        if filter > 1 {
+            return Err(format!("index: unknown filter id {}", filter));
+        }
         let crc = u32::from_le_bytes(take(data, &mut pos, 4)?.try_into().unwrap());
         let mut sha = [0u8; 32];
         sha.copy_from_slice(take(data, &mut pos, 32)?);
@@ -214,6 +223,7 @@ pub fn decode_index(data: &[u8]) -> Result<Vec<Entry>, String> {
             crc32: crc,
             sha256: sha,
             stream_offset,
+            filter,
             data: Vec::new(),
         });
     }

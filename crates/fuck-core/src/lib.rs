@@ -1,6 +1,7 @@
 //! fuck-core: self-developed compression engine + .fuck container + zip/tar/tar.gz compatibility.
 
 pub mod archive;
+pub mod bcj;
 pub mod crc;
 pub mod crypto;
 pub mod deflate;
@@ -134,6 +135,13 @@ pub fn compress(
     let mut encrypted = false;
     match fmt {
         Format::Fuck => {
+            // per-file reversible filter for x86/x64 executables (BCJ-like)
+            for e in entries.iter_mut().filter(|e| !e.is_dir) {
+                if bcj::detect_x86(&e.data) {
+                    bcj::x86_forward(&mut e.data);
+                    e.filter = bcj::FILTER_X86;
+                }
+            }
             let stream = archive::build_solid_stream(&mut entries);
             let opts = format::FuckOptions {
                 password: password.map(|s| s.to_string()),

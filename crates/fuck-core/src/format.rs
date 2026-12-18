@@ -6,6 +6,7 @@ use std::path::Path;
 use zeroize::Zeroize;
 
 use crate::archive::{decode_index, encode_index, validate_extract_paths, Entry};
+use crate::bcj;
 use crate::crc::{crc32, ct_eq, sha256};
 use crate::crypto::{
     chunk_nonce, derive_kek, derive_subkey, open, random_bytes, seal, CIPHER_NONE,
@@ -16,7 +17,7 @@ use crate::fcm;
 use crate::lzc;
 
 pub const MAGIC: [u8; 4] = *b"FUCK";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 const BODY_LEN: usize = 254;
 pub const HEADER_LEN: usize = BODY_LEN + 32; // 286
 
@@ -214,14 +215,20 @@ impl HeaderRaw {
         if &data[0..4] != MAGIC {
             return Err("fuck: bad magic".into());
         }
-        if data[4] != VERSION {
-            return Err(format!("fuck: unsupported version {}", data[4]));
-        }
         // v0.1.0 legacy archive (198-byte header, sha256 over first 166 bytes)
         if data.len() >= 198 && data[4] == 1 && ct_eq(&sha256(&data[..166]), &data[166..198]) {
             return Err(
                 "fuck: v0.1.0 旧格式存档不兼容 (198 字节头)，请用旧版程序解压或重新压缩".to_string(),
             );
+        }
+        if data[4] != VERSION {
+            if data[4] == 1 {
+                return Err(
+                    "fuck: v0.2.x 旧格式存档不兼容 (version 1, 索引无 filter 字段)，请用旧版程序解压或重新压缩"
+                        .to_string(),
+                );
+            }
+            return Err(format!("fuck: unsupported version {}", data[4]));
         }
         let body = &data[..BODY_LEN];
         let digest = sha256(body);
@@ -815,18 +822,27 @@ pub fn extract_fuck(path: &Path, outdir: &Path, password: Option<&str>) -> Resul
         if end > solid.len() {
             return Err(format!("fuck: entry {} out of range", e.path));
         }
-        let data = &solid[start..end];
-        if crc32(data) != e.crc32 {
+        let raw_slice = &solid[start..end];
+        let data: std::borrow::Cow<[u8]> = if e.filter == bcj::FILTER_X86 {
+            let mut v = raw_slice.to_vec();
+            bcj::x86_backward(&mut v);
+            std::borrow::Cow::Owned(v)
+        } else if e.filter == bcj::FILTER_NONE {
+            std::borrow::Cow::Borrowed(raw_slice)
+        } else {
+            return Err(format!("fuck: unknown filter {} for {}", e.filter, e.path));
+        };
+        if crc32(&data) != e.crc32 {
             return Err(format!("fuck: crc mismatch for {}", e.path));
         }
-        if sha256(data) != e.sha256 {
+        if sha256(&data) != e.sha256 {
             return Err(format!("fuck: sha256 mismatch for {}", e.path));
         }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
         }
-        fs::write(&dest, data).map_err(|e| format!("cannot write {}: {}", dest.display(), e))?;
+        fs::write(&dest, &data).map_err(|e| format!("cannot write {}: {}", dest.display(), e))?;
         files += 1;
     }
     Ok(files)
@@ -854,6 +870,7 @@ mod tests {
                 crc32: 0,
                 sha256: [0u8; 32],
                 stream_offset: 0,
+                filter: 0,
                 data: Vec::new(),
             },
             Entry {
@@ -864,6 +881,7 @@ mod tests {
                 crc32: 0,
                 sha256: [0u8; 32],
                 stream_offset: 0,
+                filter: 0,
                 data: b"hello world hello world hello world hello world\n".repeat(50),
             },
             Entry {
@@ -874,6 +892,7 @@ mod tests {
                 crc32: 0,
                 sha256: [0u8; 32],
                 stream_offset: 0,
+                filter: 0,
                 data: (0..5000u32).map(|i| (i * 31 % 251) as u8).collect(),
             },
         ];

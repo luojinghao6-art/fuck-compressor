@@ -303,6 +303,7 @@ mod tests {
             crc32: 0,
             sha256: [0; 32],
             stream_offset: 0,
+            filter: 0,
             data: b"abc".to_vec(),
         }];
         let bytes = tar_create_bytes(&entries).unwrap();

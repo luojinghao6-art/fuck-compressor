@@ -12,9 +12,12 @@ const TB_ORDER3: u32 = 22;
 const TB_ORDER4: u32 = 22;
 const TB_ORDER6: u32 = 22;
 const TB_WORD: u32 = 21;
+const TB_ORDER8: u32 = 22;
+const TB_SPARSE: u32 = 21;
 const TB_MATCH: u32 = 22;
 
-const NMODELS: usize = 7; // order0, order1, order2, order3, order4, order6, word
+// order0, order1, order2, order3, order4, order6, word, order8, sparse1..4
+const NMODELS: usize = 12;
 const NINPUTS: usize = NMODELS + 2; // + match + bias
 
 // ---------------- stretch / squash tables (integer, deterministic) ----------------
@@ -339,14 +342,19 @@ impl<'a> Decoder<'a> {
 // ---------------- Context model ----------------
 
 struct Tables_ {
-    t0: Vec<u8>,     // order-0: 256
-    t1: Vec<u8>,     // order-1: 65536
-    t2: Vec<u8>,     // order-2 hashed
-    t3: Vec<u8>,     // order-3 hashed
-    t4: Vec<u8>,     // order-4 hashed
-    t6: Vec<u8>,     // order-6 hashed
-    tw: Vec<u8>,     // word hashed
-    mt: Vec<u32>,    // match hash table (stores pos+1)
+    t0: Vec<u8>,  // order-0: 256
+    t1: Vec<u8>,  // order-1: 65536
+    t2: Vec<u8>,  // order-2 hashed
+    t3: Vec<u8>,  // order-3 hashed
+    t4: Vec<u8>,  // order-4 hashed
+    t6: Vec<u8>,  // order-6 hashed
+    tw: Vec<u8>,  // word hashed
+    t8: Vec<u8>,  // order-8 hashed
+    ts1: Vec<u8>, // sparse (-2,-4)
+    ts2: Vec<u8>, // sparse (-1,-3)
+    ts3: Vec<u8>, // sparse (-1,-4)
+    ts4: Vec<u8>, // sparse (-2,-3,-5)
+    mt: Vec<u32>, // match hash table (stores pos+1)
 }
 
 impl Tables_ {
@@ -359,6 +367,11 @@ impl Tables_ {
             t4: vec![0u8; 1 << TB_ORDER4],
             t6: vec![0u8; 1 << TB_ORDER6],
             tw: vec![0u8; 1 << TB_WORD],
+            t8: vec![0u8; 1 << TB_ORDER8],
+            ts1: vec![0u8; 1 << TB_SPARSE],
+            ts2: vec![0u8; 1 << TB_SPARSE],
+            ts3: vec![0u8; 1 << TB_SPARSE],
+            ts4: vec![0u8; 1 << TB_SPARSE],
             mt: vec![0u32; 1 << TB_MATCH],
         }
     }
@@ -373,6 +386,18 @@ fn hash_bytes(buf: &[u8], k: usize) -> u32 {
         h = (h ^ b as u32).wrapping_mul(0x0100_0193);
     }
     h ^ (k as u32).wrapping_mul(0x9E37_79B1)
+}
+
+/// Hash of bytes at fixed negative offsets relative to the end of buf (zeros if unavailable).
+#[inline]
+fn sparse_hash(buf: &[u8], offs: &[usize], seed: u32) -> u32 {
+    let n = buf.len();
+    let mut h: u32 = 0x811C_9DC5 ^ seed;
+    for (k, &off) in offs.iter().enumerate() {
+        let b = if n >= off { buf[n - off] } else { 0 };
+        h = (h ^ (b as u32 + 1)).wrapping_mul(0x0100_0193).wrapping_add(k as u32);
+    }
+    h ^ (offs.len() as u32).wrapping_mul(0x9E37_79B1)
 }
 
 #[inline]
@@ -447,6 +472,11 @@ impl Predictor {
         self.base[4] = hash_bytes(buf, 4);
         self.base[5] = hash_bytes(buf, 6);
         self.base[6] = self.word_hash;
+        self.base[7] = hash_bytes(buf, 8);
+        self.base[8] = sparse_hash(buf, &[2, 4], 0x1111_1111);
+        self.base[9] = sparse_hash(buf, &[1, 3], 0x2222_2222);
+        self.base[10] = sparse_hash(buf, &[1, 4], 0x3333_3333);
+        self.base[11] = sparse_hash(buf, &[2, 3, 5], 0x4444_4444);
     }
 
     /// Called at each byte boundary with the freshly completed byte.
@@ -551,6 +581,11 @@ impl Predictor {
             mix_idx(self.base[4], c0, (1 << TB_ORDER4) - 1),
             mix_idx(self.base[5], c0, (1 << TB_ORDER6) - 1),
             mix_idx(self.base[6], c0, (1 << TB_WORD) - 1),
+            mix_idx(self.base[7], c0, (1 << TB_ORDER8) - 1),
+            mix_idx(self.base[8], c0, (1 << TB_SPARSE) - 1),
+            mix_idx(self.base[9], c0, (1 << TB_SPARSE) - 1),
+            mix_idx(self.base[10], c0, (1 << TB_SPARSE) - 1),
+            mix_idx(self.base[11], c0, (1 << TB_SPARSE) - 1),
         ];
         self.idx = idxs;
         self.states[0] = self.tb.t0[idxs[0]];
@@ -560,6 +595,11 @@ impl Predictor {
         self.states[4] = self.tb.t4[idxs[4]];
         self.states[5] = self.tb.t6[idxs[5]];
         self.states[6] = self.tb.tw[idxs[6]];
+        self.states[7] = self.tb.t8[idxs[7]];
+        self.states[8] = self.tb.ts1[idxs[8]];
+        self.states[9] = self.tb.ts2[idxs[9]];
+        self.states[10] = self.tb.ts3[idxs[10]];
+        self.states[11] = self.tb.ts4[idxs[11]];
 
         let mut x = [0i32; NINPUTS];
         for m in 0..NMODELS {
@@ -616,7 +656,12 @@ impl Predictor {
                 3 => self.tb.t3[idx] = ns,
                 4 => self.tb.t4[idx] = ns,
                 5 => self.tb.t6[idx] = ns,
-                _ => self.tb.tw[idx] = ns,
+                6 => self.tb.tw[idx] = ns,
+                7 => self.tb.t8[idx] = ns,
+                8 => self.tb.ts1[idx] = ns,
+                9 => self.tb.ts2[idx] = ns,
+                10 => self.tb.ts3[idx] = ns,
+                _ => self.tb.ts4[idx] = ns,
             }
         }
         // match model statemap
