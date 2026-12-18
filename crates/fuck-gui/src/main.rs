@@ -84,6 +84,7 @@ enum TaskOut {
     Listed(Result<ArchiveView, String>),
     Compressed(Result<(ArchiveView, String, Option<String>), String>),
     Extracted(Result<(String, PathBuf), String>),
+    Opened(Result<(String, String), String>),
     Tested(Result<String, String>),
 }
 
@@ -161,6 +162,8 @@ enum MenuAct {
     Report,
     TogglePreview,
     OpenFolder,
+    OpenDefault,
+    OpenAs,
     Clear,
     About,
     Quit,
@@ -182,6 +185,7 @@ struct FuckApp {
     pending_open: Option<PathBuf>,
     last_title: String,
     last_done_dir: Option<PathBuf>,
+    last_opened: Option<String>,
     // automation/test driver (enabled when env FUCK_GUI_CTL is set)
     auto_dir: Option<PathBuf>,
     auto_off: u64,
@@ -210,6 +214,7 @@ impl FuckApp {
             pending_open: None,
             last_title: String::new(),
             last_done_dir: None,
+            last_opened: None,
             auto_dir: std::env::var_os("FUCK_GUI_CTL").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
             auto_off: 0,
             shot_req: None,
@@ -555,6 +560,18 @@ impl FuckApp {
                         text: detail_msg(&msg, &e),
                     };
                 }
+                TaskOut::Opened(Ok((msg, path))) => {
+                    self.status = msg;
+                    self.last_opened = Some(path);
+                }
+                TaskOut::Opened(Err(e)) => {
+                    let m = friendly_error(&e);
+                    self.status = format!("打开失败：{}", m);
+                    self.modal = Modal::Message {
+                        title: "无法打开文件".into(),
+                        text: detail_msg(&m, &e),
+                    };
+                }
                 TaskOut::Tested(Ok(m)) => self.status = m,
                 TaskOut::Tested(Err(e)) => {
                     self.status = e.clone();
@@ -731,6 +748,19 @@ impl eframe::App for FuckApp {
                             ui.close();
                         }
                         ui.separator();
+                        let has_sel_file = self
+                            .selected
+                            .and_then(|i| self.archive.as_ref().and_then(|a| a.rows.get(i)).map(|r| !r.is_dir))
+                            .unwrap_or(false);
+                        if ui.add_enabled(has_sel_file && !busy, egui::Button::new("用默认程序打开")).clicked() {
+                            act = Some(MenuAct::OpenDefault);
+                            ui.close();
+                        }
+                        if ui.add_enabled(has_sel_file && !busy, egui::Button::new("打开方式…")).clicked() {
+                            act = Some(MenuAct::OpenAs);
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.add_enabled(has_arc, egui::Button::new("清空列表")).clicked() {
                             act = Some(MenuAct::Clear);
                             ui.close();
@@ -887,6 +917,8 @@ impl eframe::App for FuckApp {
         let _ = open_dir_clicked;
 
         // ---------------- central ----------------
+        let mut open_req: Option<usize> = None;
+        let mut pv_act = PreviewAct::default();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(C_PANEL))
             .show(ctx, |ui| {
@@ -903,7 +935,7 @@ impl eframe::App for FuckApp {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_width(table_w);
-                                draw_table(ui, a, &mut self.selected);
+                                draw_table(ui, a, &mut self.selected, &mut open_req);
                             },
                         );
                         if show_pv {
@@ -922,16 +954,36 @@ impl eframe::App for FuckApp {
                                     .max_rect(inner)
                                     .layout(egui::Layout::top_down(egui::Align::Min)),
                             );
-                            draw_preview(&mut child, a, self.selected, &self.preview_state);
+                            draw_preview(&mut child, a, self.selected, &self.preview_state, &mut pv_act);
                         }
                     });
-                    if self.selected != prev_sel {
+                    if open_req.is_none() && self.selected != prev_sel {
                         self.on_selection_changed(ctx);
                     }
                 } else {
                     draw_empty_state(ui, &mut act);
                 }
             });
+        if let Some(i) = open_req {
+            let is_file = self
+                .archive
+                .as_ref()
+                .and_then(|a| a.rows.get(i))
+                .map(|r| !r.is_dir)
+                .unwrap_or(false);
+            self.selected = Some(i);
+            self.on_selection_changed(ctx);
+            if is_file {
+                self.open_entry_with_system(ctx, i, LaunchKind::Default);
+            }
+        } else if pv_act.open_default || pv_act.open_as {
+            if let Some(i) = self.selected {
+                let kind = if pv_act.open_default { LaunchKind::Default } else { LaunchKind::OpenAs };
+                self.open_entry_with_system(ctx, i, kind);
+            }
+        } else if pv_act.save_as {
+            self.save_entry_as_dialog(ctx);
+        }
 
         // ---------------- menu actions ----------------
         if let Some(a) = act {
@@ -1028,6 +1080,16 @@ impl eframe::App for FuckApp {
                         }
                     }
                 }
+                MenuAct::OpenDefault => {
+                    if let Some(i) = self.selected {
+                        self.open_entry_with_system(ctx, i, LaunchKind::Default);
+                    }
+                }
+                MenuAct::OpenAs => {
+                    if let Some(i) = self.selected {
+                        self.open_entry_with_system(ctx, i, LaunchKind::OpenAs);
+                    }
+                }
                 MenuAct::Clear => {
                     self.archive = None;
                     self.archive_pw = None;
@@ -1097,13 +1159,14 @@ impl FuckApp {
             PreviewState::Error(e) => format!("error({})", e.replace('\n', " ")),
         };
         format!(
-            "STATE archive={} rows={} selected={:?} modal={} preview={} running={} status={}",
+            "STATE archive={} rows={} selected={:?} modal={} preview={} running={} opened={} status={}",
             archive,
             rows,
             self.selected,
             modal,
             preview,
             self.busy(),
+            self.last_opened.clone().unwrap_or_else(|| "-".into()),
             self.status.replace('\n', " ")
         )
     }
@@ -1316,6 +1379,39 @@ impl FuckApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w, h)));
                 }
             }
+            "open-default" | "open-as" => {
+                let idx = parts
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .or(self.selected);
+                let ok = idx
+                    .and_then(|i| self.archive.as_ref().and_then(|a| a.rows.get(i)).map(|r| (i, !r.is_dir)));
+                match ok {
+                    Some((i, true)) if !self.busy() => {
+                        self.selected = Some(i);
+                        self.on_selection_changed(ctx);
+                        let kind = if parts[0] == "open-default" { LaunchKind::Default } else { LaunchKind::OpenAs };
+                        self.open_entry_with_system(ctx, i, kind);
+                    }
+                    Some((_, false)) => auto_log(dir, "ERR not a file"),
+                    _ => auto_log(dir, "ERR no file selected"),
+                }
+            }
+            "saveas" if parts.len() >= 2 => {
+                let idx = parts
+                    .get(2)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .or(self.selected);
+                let ok = idx
+                    .and_then(|i| self.archive.as_ref().and_then(|a| a.rows.get(i)).map(|r| (i, !r.is_dir)));
+                match ok {
+                    Some((i, true)) if !self.busy() => {
+                        self.spawn_save_entry(ctx, i, PathBuf::from(parts[1]));
+                    }
+                    Some((_, false)) => auto_log(dir, "ERR not a file"),
+                    _ => auto_log(dir, "ERR no file selected"),
+                }
+            }
             "screenshot" if parts.len() >= 2 => {
                 self.shot_req = Some(parts[1].to_string());
             }
@@ -1327,6 +1423,93 @@ impl FuckApp {
                 auto_log(dir, &format!("ERR unknown command: {}", other));
             }
         }
+    }
+
+    /// Extract one entry to a temp folder and launch it with the Windows default app
+    /// (or the "Open with" dialog).
+    fn open_entry_with_system(&mut self, ctx: &egui::Context, row_idx: usize, kind: LaunchKind) {
+        if self.busy() {
+            self.status = "有任务正在进行中，请稍候…".to_string();
+            return;
+        }
+        let Some(a) = self.archive.clone() else { return };
+        let Some(row) = a.rows.get(row_idx).cloned() else { return };
+        if row.is_dir {
+            return;
+        }
+        let short = row.name.rsplit('/').next().unwrap_or(&row.name).to_string();
+        let dest = entry_temp_path(&a, &row.name);
+        let do_launch = self.auto_dir.is_none() && std::env::var_os("FUCK_GUI_NO_LAUNCH").is_none();
+        let pw = self.archive_pw.clone();
+        self.active += 1;
+        self.started = Instant::now();
+        self.status = format!("正在用系统程序打开 {} …", short);
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<(String, String), String> {
+                let bytes = fuck_core::read_entry(&a.path, &row.name, pw.as_deref())?;
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("无法创建临时目录：{}", e))?;
+                }
+                std::fs::write(&dest, &bytes).map_err(|e| format!("无法写入临时文件：{}", e))?;
+                if do_launch {
+                    match kind {
+                        LaunchKind::Default => shell_open_default(&dest),
+                        LaunchKind::OpenAs => shell_open_as(&dest),
+                    }
+                }
+                let msg = match kind {
+                    LaunchKind::Default => format!("已用系统默认程序打开：{}", short),
+                    LaunchKind::OpenAs => format!("已打开「打开方式」对话框：{}", short),
+                };
+                Ok((msg, dest.to_string_lossy().to_string()))
+            })();
+            let _ = tx.send(TaskOut::Opened(res));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn save_entry_as_dialog(&mut self, ctx: &egui::Context) {
+        let Some(a) = self.archive.clone() else { return };
+        let Some(i) = self.selected else { return };
+        let Some(row) = a.rows.get(i).cloned() else { return };
+        if row.is_dir || self.busy() {
+            return;
+        }
+        let short = row.name.rsplit('/').next().unwrap_or(&row.name).to_string();
+        let Some(dest) = rfd::FileDialog::new()
+            .set_title("另存为")
+            .set_file_name(&short)
+            .save_file()
+        else {
+            return;
+        };
+        self.spawn_save_entry(ctx, i, dest);
+    }
+
+    fn spawn_save_entry(&mut self, ctx: &egui::Context, row_idx: usize, dest: PathBuf) {
+        let Some(a) = self.archive.clone() else { return };
+        let Some(row) = a.rows.get(row_idx).cloned() else { return };
+        if row.is_dir {
+            return;
+        }
+        let short = row.name.rsplit('/').next().unwrap_or(&row.name).to_string();
+        let pw = self.archive_pw.clone();
+        self.active += 1;
+        self.started = Instant::now();
+        self.status = format!("正在另存 {} …", short);
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<(String, String), String> {
+                let bytes = fuck_core::read_entry(&a.path, &row.name, pw.as_deref())?;
+                std::fs::write(&dest, &bytes).map_err(|e| format!("无法写入 {}：{}", dest.display(), e))?;
+                Ok((format!("已另存为：{}", dest.display()), dest.to_string_lossy().to_string()))
+            })();
+            let _ = tx.send(TaskOut::Opened(res));
+            ctx2.request_repaint();
+        });
     }
 
     fn on_selection_changed(&mut self, ctx: &egui::Context) {
@@ -1686,6 +1869,74 @@ impl FuckApp {
 }
 
 // ---------------- helpers ----------------
+
+#[derive(Clone, Copy)]
+enum LaunchKind {
+    Default,
+    OpenAs,
+}
+
+fn sanitize_component(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            ':' | '*' | '?' | '"' | '<' | '>' | '|' | '/' | '\\' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect()
+}
+
+fn entry_temp_path(a: &ArchiveView, entry_name: &str) -> PathBuf {
+    let mut p = std::env::temp_dir()
+        .join("fuck-open")
+        .join(sanitize_component(&a.file_name()));
+    for comp in entry_name.replace('\\', "/").split('/') {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            continue;
+        }
+        p.push(sanitize_component(comp));
+    }
+    p
+}
+
+#[cfg(windows)]
+fn shell_open_default(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            op: *const u16,
+            file: *const u16,
+            params: *const u16,
+            dir: *const u16,
+            show: i32,
+        ) -> *mut core::ffi::c_void;
+    }
+    let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+    let op = wide(std::ffi::OsStr::new("open"));
+    let file = wide(path.as_os_str());
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_open_default(_path: &Path) {}
+
+fn shell_open_as(path: &Path) {
+    let _ = std::process::Command::new("rundll32.exe")
+        .arg("shell32.dll,OpenAs_RunDLL")
+        .arg(path)
+        .spawn();
+}
 
 fn path_stats(inputs: &[PathBuf]) -> (u64, usize) {
     fn walk(p: &Path, bytes: &mut u64, files: &mut usize) {
@@ -2269,7 +2520,7 @@ fn fmt_mtime(unix: u64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, dd, rem / 3600, (rem % 3600) / 60)
 }
 
-fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>) {
+fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>, open_request: &mut Option<usize>) {
     let w = ui.available_width();
     let narrow = w < 900.0;
     let c_icon = 26.0;
@@ -2385,7 +2636,9 @@ fn draw_table(ui: &mut egui::Ui, a: &ArchiveView, selected: &mut Option<usize>) 
                         p.text(Pos2::new(l + x_time_l, y), Align2::LEFT_CENTER, mt, font(12.0), C_DIM);
                     }
                 }
-                if resp.clicked() {
+                if resp.double_clicked() {
+                    *open_request = Some(i);
+                } else if resp.clicked() {
                     new_sel = Some(i);
                 }
             }
@@ -2543,7 +2796,14 @@ fn pv_chip(ui: &mut egui::Ui, text: &str) {
         });
 }
 
-fn draw_preview(ui: &mut egui::Ui, a: &ArchiveView, sel: Option<usize>, state: &PreviewState) {
+#[derive(Default)]
+struct PreviewAct {
+    open_default: bool,
+    open_as: bool,
+    save_as: bool,
+}
+
+fn draw_preview(ui: &mut egui::Ui, a: &ArchiveView, sel: Option<usize>, state: &PreviewState, act: &mut PreviewAct) {
     let row = sel.and_then(|i| a.rows.get(i));
     let Some(r) = row else {
         ui.add_space(48.0);
@@ -2579,6 +2839,38 @@ fn draw_preview(ui: &mut egui::Ui, a: &ArchiveView, sel: Option<usize>, state: &
     ui.add_space(6.0);
     let (dr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(dr, CornerRadius::ZERO, C_LINE);
+    if !r.is_dir {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new("用默认程序打开").size(12.0).color(Color32::WHITE))
+                        .fill(C_BLUE)
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(0.0, 26.0)),
+                )
+                .on_hover_text("解压到临时目录并用 Windows 默认关联程序打开（也可以双击列表行）")
+                .clicked()
+            {
+                act.open_default = true;
+            }
+            if ui
+                .add(egui::Button::new(egui::RichText::new("打开方式…").size(12.0)).corner_radius(CornerRadius::same(5)).min_size(Vec2::new(0.0, 26.0)))
+                .on_hover_text("选择用哪个程序打开")
+                .clicked()
+            {
+                act.open_as = true;
+            }
+            if ui
+                .add(egui::Button::new(egui::RichText::new("另存为…").size(12.0)).corner_radius(CornerRadius::same(5)).min_size(Vec2::new(0.0, 26.0)))
+                .on_hover_text("把选中的文件提取到指定位置")
+                .clicked()
+            {
+                act.save_as = true;
+            }
+        });
+    }
     ui.add_space(8.0);
     match state {
         PreviewState::Empty => {
