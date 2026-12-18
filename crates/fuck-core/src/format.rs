@@ -12,6 +12,7 @@ use crate::crypto::{
     CIPHER_XCHACHA20POLY1305, KDF_ARGON2ID, KDF_NONE,
 };
 use crate::deflate::inflate_limited;
+use crate::fcm;
 use crate::lzc;
 
 pub const MAGIC: [u8; 4] = *b"FUCK";
@@ -22,6 +23,7 @@ pub const HEADER_LEN: usize = BODY_LEN + 32; // 286
 pub const CODEC_STORE: u8 = 0;
 pub const CODEC_LZC: u8 = 1;
 pub const CODEC_DEFLATE: u8 = 2;
+pub const CODEC_FCM: u8 = 3;
 
 const FLAG_ENCRYPTED: u8 = 1;
 
@@ -38,6 +40,7 @@ pub fn codec_name(c: u8) -> &'static str {
         CODEC_STORE => "store",
         CODEC_LZC => "lzc",
         CODEC_DEFLATE => "deflate",
+        CODEC_FCM => "fcm",
         _ => "unknown",
     }
 }
@@ -56,24 +59,27 @@ pub fn check_decompress_budget(comp_len: u64, raw_len: u64) -> Result<(), String
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Strategy {
-    Size,
-    Fast,
+    Size,  // FCM context-mixing (best ratio)
+    Fast,  // LZC level 3
+    Lzc,   // LZC at requested level (default 9)
     Store,
 }
 
 impl Strategy {
     pub fn parse(s: &str) -> Result<Strategy, String> {
         match s.to_ascii_lowercase().as_str() {
-            "size" | "auto" | "best" => Ok(Strategy::Size),
+            "size" | "auto" | "best" | "fcm" => Ok(Strategy::Size),
             "fast" => Ok(Strategy::Fast),
+            "lzc" | "lz" => Ok(Strategy::Lzc),
             "store" | "none" => Ok(Strategy::Store),
-            _ => Err(format!("unknown strategy: {} (use size|fast|store)", s)),
+            _ => Err(format!("unknown strategy: {} (use size|fast|lzc|store)", s)),
         }
     }
     pub fn label(&self) -> &'static str {
         match self {
             Strategy::Size => "size",
             Strategy::Fast => "fast",
+            Strategy::Lzc => "lzc",
             Strategy::Store => "store",
         }
     }
@@ -330,7 +336,7 @@ impl HeaderRaw {
         if self.chunk_size < MIN_CHUNK || self.chunk_size > MAX_CHUNK {
             return Err("fuck: bad chunk size in header".into());
         }
-        if self.index_codec > CODEC_DEFLATE || self.payload_codec > CODEC_DEFLATE {
+        if self.index_codec > CODEC_FCM || self.payload_codec > CODEC_FCM {
             return Err("fuck: unknown codec id in header".into());
         }
         if self.index_raw_len > MAX_RAW_ABS || self.payload_raw_len > MAX_RAW_ABS {
@@ -361,6 +367,7 @@ fn decompress_codec(codec: u8, comp: &[u8], raw_len: u64) -> Result<Vec<u8>, Str
         }
         CODEC_LZC => lzc::decompress(comp, raw_len),
         CODEC_DEFLATE => inflate_limited(comp, raw_len),
+        CODEC_FCM => fcm::decompress(comp, raw_len),
         _ => Err(format!("fuck: unknown codec {}", codec)),
     }
 }
@@ -384,7 +391,18 @@ fn looks_incompressible(stream: &[u8]) -> bool {
 fn compress_solid(stream: &[u8], strategy: Strategy, level_override: Option<u32>) -> (u8, Vec<u8>) {
     match strategy {
         Strategy::Store => (CODEC_STORE, stream.to_vec()),
-        Strategy::Fast | Strategy::Size => {
+        Strategy::Size => {
+            if looks_incompressible(stream) {
+                return (CODEC_STORE, stream.to_vec());
+            }
+            let c = fcm::compress(stream);
+            if c.len() < stream.len() {
+                (CODEC_FCM, c)
+            } else {
+                (CODEC_STORE, stream.to_vec())
+            }
+        }
+        Strategy::Fast | Strategy::Lzc => {
             if looks_incompressible(stream) {
                 return (CODEC_STORE, stream.to_vec());
             }

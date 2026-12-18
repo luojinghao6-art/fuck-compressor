@@ -4,6 +4,7 @@ pub mod archive;
 pub mod crc;
 pub mod crypto;
 pub mod deflate;
+pub mod fcm;
 pub mod format;
 pub mod gzip;
 pub mod lzc;
