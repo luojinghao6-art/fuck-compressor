@@ -45,7 +45,6 @@ struct MatchFinder<'a> {
     head: Vec<u32>,
     prev: Vec<u32>,
     inserted: usize,
-    word: u64, // bit mask of chars in last 8 bytes for quick rejection
 }
 
 impl<'a> MatchFinder<'a> {
@@ -55,7 +54,6 @@ impl<'a> MatchFinder<'a> {
             head: vec![NONE; HASH_SIZE],
             prev: vec![NONE; data.len()],
             inserted: 0,
-            word: 0,
         }
     }
 

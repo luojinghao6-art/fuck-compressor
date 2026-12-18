@@ -262,7 +262,7 @@ fn tokenize(data: &[u8], level: u32) -> Vec<Tok> {
     let n = data.len();
     let mut pos = 0usize;
     while pos < n {
-        let (mut blen, mut bdist) = lz.find(pos);
+        let (mut blen, bdist) = lz.find(pos);
         lz.insert(pos);
         if blen >= 3 && blen < 258 && pos + 1 < n {
             let (l2, _d2) = lz.find(pos + 1);

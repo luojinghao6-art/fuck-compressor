@@ -5,7 +5,7 @@ use std::path::Path;
 
 use zeroize::Zeroize;
 
-use crate::archive::{decode_index, encode_index, sanitize_path, Entry};
+use crate::archive::{decode_index, encode_index, validate_extract_paths, Entry};
 use crate::crc::{crc32, ct_eq, sha256};
 use crate::crypto::{
     chunk_nonce, derive_kek, derive_subkey, open, random_bytes, seal, CIPHER_NONE,
@@ -28,9 +28,9 @@ pub const CODEC_FCM: u8 = 3;
 const FLAG_ENCRYPTED: u8 = 1;
 
 // Sanity limits (anti-DoS on malicious headers)
-const MAX_KDF_M_KIB: u32 = 1_048_576; // 1 GiB
-const MAX_KDF_T: u32 = 64;
-const MAX_KDF_P: u32 = 16;
+const MAX_KDF_M_KIB: u32 = 262_144; // 256 MiB
+const MAX_KDF_T: u32 = 16;
+const MAX_KDF_P: u32 = 8;
 const MIN_CHUNK: u64 = 4096;
 const MAX_CHUNK: u64 = 1 << 28;
 const MAX_RAW_ABS: u64 = 16 << 30; // 16 GiB absolute decompressed cap in v1
@@ -47,10 +47,22 @@ pub fn codec_name(c: u8) -> &'static str {
 
 /// Decompression budget guard against tiny compressed data claiming huge output.
 pub fn check_decompress_budget(comp_len: u64, raw_len: u64) -> Result<(), String> {
-    let budget = comp_len.saturating_mul(256).saturating_add(256 << 20);
+    let budget = comp_len.saturating_mul(256).saturating_add(16 << 20);
     if raw_len > budget || raw_len > MAX_RAW_ABS {
         return Err(format!(
             "decompression budget exceeded: {} bytes requested from {} compressed bytes",
+            raw_len, comp_len
+        ));
+    }
+    Ok(())
+}
+
+/// Tighter budget for the (normally tiny) encrypted/compressed index blob.
+pub fn check_index_budget(comp_len: u64, raw_len: u64) -> Result<(), String> {
+    let budget = comp_len.saturating_mul(64).saturating_add(4 << 20);
+    if raw_len > budget || raw_len > (512 << 20) {
+        return Err(format!(
+            "index decompression budget exceeded: {} bytes requested from {} compressed bytes",
             raw_len, comp_len
         ));
     }
@@ -205,6 +217,12 @@ impl HeaderRaw {
         if data[4] != VERSION {
             return Err(format!("fuck: unsupported version {}", data[4]));
         }
+        // v0.1.0 legacy archive (198-byte header, sha256 over first 166 bytes)
+        if data.len() >= 198 && data[4] == 1 && ct_eq(&sha256(&data[..166]), &data[166..198]) {
+            return Err(
+                "fuck: v0.1.0 旧格式存档不兼容 (198 字节头)，请用旧版程序解压或重新压缩".to_string(),
+            );
+        }
         let body = &data[..BODY_LEN];
         let digest = sha256(body);
         if !ct_eq(&digest, &data[BODY_LEN..HEADER_LEN]) {
@@ -324,8 +342,16 @@ impl HeaderRaw {
                 return Err("fuck: stored length fields inconsistent".into());
             }
         } else {
-            if self.cipher != CIPHER_NONE || self.kdf != KDF_NONE {
-                return Err("fuck: inconsistent cipher flags".into());
+            if self.cipher != CIPHER_NONE
+                || self.kdf != KDF_NONE
+                || self.kdf_m != 0
+                || self.kdf_t != 0
+                || self.kdf_p != 0
+                || self.salt != [0u8; 16]
+                || self.wrap_nonce != [0u8; 24]
+                || self.wrapped != [0u8; 48]
+            {
+                return Err("fuck: inconsistent cipher flags in plaintext archive".into());
             }
             if self.index_stored_len != self.index_comp_len
                 || self.payload_stored_len != self.payload_comp_len
@@ -357,7 +383,19 @@ fn chunk_count(comp_len: u64, chunk_size: u64) -> u64 {
 }
 
 fn decompress_codec(codec: u8, comp: &[u8], raw_len: u64) -> Result<Vec<u8>, String> {
-    check_decompress_budget(comp.len() as u64, raw_len)?;
+    if codec == CODEC_FCM {
+        // FCM decodes at ~1 MB/s and allocates ~2x raw_len + 34 MB: stricter budget.
+        let budget = (comp.len() as u64).saturating_mul(1024).saturating_add(16 << 20);
+        if raw_len > budget || raw_len > (1 << 30) {
+            return Err(format!(
+                "fcm decompression budget exceeded: {} bytes requested from {} compressed bytes",
+                raw_len,
+                comp.len()
+            ));
+        }
+    } else {
+        check_decompress_budget(comp.len() as u64, raw_len)?;
+    }
     match codec {
         CODEC_STORE => {
             if comp.len() as u64 != raw_len {
@@ -373,17 +411,21 @@ fn decompress_codec(codec: u8, comp: &[u8], raw_len: u64) -> Result<Vec<u8>, Str
 }
 
 /// Quick compressibility probe: if a sample doesn't shrink at all, store the whole stream.
+/// For large streams samples start / middle / end (non-overlapping, 256 KiB each).
 fn looks_incompressible(stream: &[u8]) -> bool {
     if stream.len() < 4096 {
         return false;
     }
-    let sample_len = stream.len().min(256 << 10);
-    let third = sample_len / 3;
-    let mut sample = Vec::with_capacity(sample_len);
-    sample.extend_from_slice(&stream[..third]);
-    let mid = stream.len() / 2;
-    sample.extend_from_slice(&stream[mid..(mid + third).min(stream.len())]);
-    sample.extend_from_slice(&stream[stream.len() - (sample_len - 2 * third)..]);
+    const SEG: usize = 256 << 10;
+    if stream.len() <= 3 * SEG {
+        let c = lzc::compress(stream, 1);
+        return c.len() >= stream.len() * 995 / 1000;
+    }
+    let mid = stream.len() / 2 - SEG / 2;
+    let mut sample = Vec::with_capacity(3 * SEG);
+    sample.extend_from_slice(&stream[..SEG]);
+    sample.extend_from_slice(&stream[mid..mid + SEG]);
+    sample.extend_from_slice(&stream[stream.len() - SEG..]);
     let c = lzc::compress(&sample, 1);
     c.len() >= sample.len() * 995 / 1000
 }
@@ -395,9 +437,12 @@ fn compress_solid(stream: &[u8], strategy: Strategy, level_override: Option<u32>
             if looks_incompressible(stream) {
                 return (CODEC_STORE, stream.to_vec());
             }
-            let c = fcm::compress(stream);
-            if c.len() < stream.len() {
-                (CODEC_FCM, c)
+            let lvl = level_override.unwrap_or(9).clamp(1, 9);
+            let lz = lzc::compress(stream, lvl);
+            let fc = fcm::compress(stream);
+            let best = if fc.len() <= lz.len() { (CODEC_FCM, fc) } else { (CODEC_LZC, lz) };
+            if best.1.len() < stream.len() {
+                best
             } else {
                 (CODEC_STORE, stream.to_vec())
             }
@@ -608,12 +653,14 @@ fn parse_and_unlock(path: &Path, password: Option<&str>) -> Result<Parsed, Strin
         let mut kek = derive_kek(pwd.as_bytes(), &hdr.salt, hdr.kdf_m, hdr.kdf_t, hdr.kdf_p)?;
         let res = open(&kek, &hdr.wrap_nonce, b"FUCK-DEK-v1", &hdr.wrapped);
         kek.zeroize();
-        let dek_vec = res.map_err(|_| "wrong password or corrupted archive".to_string())?;
+        let mut dek_vec = res.map_err(|_| "wrong password or corrupted archive".to_string())?;
         if dek_vec.len() != 32 {
+            dek_vec.zeroize();
             return Err("fuck: bad wrapped key".into());
         }
         let mut dek = [0u8; 32];
         dek.copy_from_slice(&dek_vec);
+        dek_vec.zeroize();
         key = Some(dek);
     } else if password.is_some() {
         return Err("archive is not encrypted (remove -p)".into());
@@ -636,9 +683,11 @@ impl Parsed {
         let blob =
             &self.data[self.index_start..self.index_start + self.hdr.index_stored_len as usize];
         let comp: Vec<u8> = if let Some(dek) = &self.key {
-            let idx_key = derive_subkey(dek, b"FUCK-INDEX-v1");
+            let mut idx_key = derive_subkey(dek, b"FUCK-INDEX-v1");
             let nonce = chunk_nonce(&self.hdr.nonce_prefix, u64::MAX);
-            open(&idx_key, &nonce, &make_aad(&self.body_hash, b"IDX", 0, 0), blob)?
+            let r = open(&idx_key, &nonce, &make_aad(&self.body_hash, b"IDX", 0, 0), blob);
+            idx_key.zeroize();
+            r?
         } else {
             blob.to_vec()
         };
@@ -647,6 +696,7 @@ impl Parsed {
         {
             return Err("fuck: index integrity check failed".into());
         }
+        check_index_budget(comp.len() as u64, self.hdr.index_raw_len)?;
         let raw = decompress_codec(self.hdr.index_codec, &comp, self.hdr.index_raw_len)?;
         if raw.len() as u64 != self.hdr.index_raw_len {
             return Err("fuck: index raw length mismatch".into());
@@ -657,7 +707,7 @@ impl Parsed {
     fn decode_solid(&self) -> Result<Vec<u8>, String> {
         let blob = &self.data[self.payload_start..];
         let comp: Vec<u8> = if let Some(dek) = &self.key {
-            let pay_key = derive_subkey(dek, b"FUCK-PAYLOAD-v1");
+            let mut pay_key = derive_subkey(dek, b"FUCK-PAYLOAD-v1");
             let chunk_size = self.hdr.chunk_size as usize;
             let comp_len = self.hdr.payload_comp_len as usize;
             let total_chunks = chunk_count(comp_len as u64, self.hdr.chunk_size) as usize;
@@ -680,6 +730,7 @@ impl Parsed {
                 out.extend_from_slice(&pt);
                 pos += ct_len;
             }
+            pay_key.zeroize();
             if pos != blob.len() {
                 return Err("fuck: trailing payload bytes".into());
             }
@@ -740,33 +791,18 @@ pub fn list_fuck(path: &Path, password: Option<&str>) -> Result<Vec<Entry>, Stri
     decode_index(&raw)
 }
 
-fn check_path_collision(
-    seen: &mut std::collections::HashSet<String>,
-    path: &Path,
-) -> Result<(), String> {
-    let key = path.to_string_lossy().replace('/', "\\").to_lowercase();
-    if !seen.insert(key.clone()) {
-        return Err(format!(
-            "refusing to write '{}': case-insensitive name collision with another archive entry",
-            key
-        ));
-    }
-    Ok(())
-}
-
 /// Extract all entries into outdir. Verifies size/crc32/sha256 for every file.
 pub fn extract_fuck(path: &Path, outdir: &Path, password: Option<&str>) -> Result<usize, String> {
     let p = parse_and_unlock(path, password)?;
     let idx_raw = p.decode_index_blob()?;
     let entries = decode_index(&idx_raw)?;
     let solid = p.decode_solid()?;
+    let names: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    let rels = validate_extract_paths(&names)?;
     fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
-    let mut seen = std::collections::HashSet::new();
     let mut files = 0usize;
-    for e in &entries {
-        let rel = sanitize_path(&e.path)?;
-        check_path_collision(&mut seen, &rel)?;
-        let dest = outdir.join(&rel);
+    for (e, rel) in entries.iter().zip(rels.iter()) {
+        let dest = outdir.join(rel);
         if e.is_dir {
             fs::create_dir_all(&dest)
                 .map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;

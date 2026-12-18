@@ -126,7 +126,7 @@ impl StateMap {
     /// Flat-initialized map (probability 0.5, count 0) for arbitrary indices.
     fn new_flat() -> Self {
         StateMap {
-            t: vec![(1u32 << 21) << 10; 256],
+            t: vec![(1u32 << 21) << 10; 64],
         }
     }
 
@@ -288,7 +288,7 @@ struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    fn new(data: &'a [u8]) -> Result<Self, String> {
         let mut d = Decoder {
             x1: 0,
             x2: 0xFFFF_FFFF,
@@ -297,22 +297,25 @@ impl<'a> Decoder<'a> {
             pos: 0,
         };
         for _ in 0..4 {
-            d.x = (d.x << 8) | d.next_byte() as u32;
+            let b = d
+                .next_byte()
+                .ok_or_else(|| "fcm: truncated stream".to_string())?;
+            d.x = (d.x << 8) | b as u32;
         }
-        d
+        Ok(d)
     }
     #[inline]
-    fn next_byte(&mut self) -> u8 {
+    fn next_byte(&mut self) -> Option<u8> {
         if self.pos < self.data.len() {
             let b = self.data[self.pos];
             self.pos += 1;
-            b
+            Some(b)
         } else {
-            0
+            None
         }
     }
     #[inline]
-    fn decode(&mut self, p: u32) -> u32 {
+    fn decode(&mut self, p: u32) -> Result<u32, String> {
         let p = p.clamp(1, 4095);
         let xmid = self.x1 + ((self.x2 - self.x1) >> 12) * p;
         let bit = if self.x <= xmid { 1 } else { 0 };
@@ -324,9 +327,12 @@ impl<'a> Decoder<'a> {
         while (self.x1 ^ self.x2) & 0xFF00_0000 == 0 {
             self.x1 <<= 8;
             self.x2 = (self.x2 << 8) | 0xFF;
-            self.x = (self.x << 8) | self.next_byte() as u32;
+            let b = self
+                .next_byte()
+                .ok_or_else(|| "fcm: truncated stream".to_string())?;
+            self.x = (self.x << 8) | b as u32;
         }
-        bit
+        Ok(bit)
     }
 }
 
@@ -409,7 +415,7 @@ impl Predictor {
         let mut p = Predictor {
             tb: Tables_::new(),
             sm,
-            mixer: Mixer::new(32 * 4), // 32 ctx * 4 match states
+            mixer: Mixer::new(32), // bitpos(8) * match_state(4)
             apm1: Apm::new(256),
             apm2: Apm::new(65536),
             buf: Vec::new(),
@@ -427,11 +433,11 @@ impl Predictor {
             x: [0; NINPUTS],
             pr: 2048,
         };
-        p.update_byte_contexts(0);
+        p.update_byte_contexts();
         p
     }
 
-    fn update_byte_contexts(&mut self, _last: u8) {
+    fn update_byte_contexts(&mut self) {
         let buf = &self.buf;
         let n = buf.len();
         self.base[0] = 0;
@@ -460,7 +466,7 @@ impl Predictor {
         } else {
             self.word_hash = 0;
         }
-        self.update_byte_contexts(byte);
+        self.update_byte_contexts();
 
         // match model update
         let pos = self.buf.len();
@@ -487,7 +493,7 @@ impl Predictor {
                 if entry > 0 {
                     let cand = (entry - 1) as usize;
                     if cand < pos {
-                        // verify at least a few bytes match backwards
+                        // verify and measure how many bytes match backwards (up to 16)
                         let mut k = 0usize;
                         while k < 4 && k < cand && self.buf[cand - 1 - k] == self.buf[pos - 1 - k] {
                             k += 1;
@@ -500,7 +506,9 @@ impl Predictor {
                     }
                 }
             }
-            self.tb.mt[mi] = (pos as u32) + 1;
+            if pos < u32::MAX as usize {
+                self.tb.mt[mi] = (pos as u32) + 1;
+            }
         }
         if self.m_active {
             self.m_pred_byte = if self.m_ptr < self.buf.len() {
@@ -572,7 +580,7 @@ impl Predictor {
                 if pb == 1 {
                     x[NMODELS] = stretch(q);
                 } else {
-                    x[NMODELS] = -stretch(4096 - q);
+                    x[NMODELS] = stretch(4096 - q);
                 }
             } else {
                 match_state = 1;
@@ -594,7 +602,7 @@ impl Predictor {
         self.pr
     }
 
-    fn update(&mut self, bit: u32, c0: u32, bitpos: u32) {
+    fn update(&mut self, bit: u32, c0: u32) {
         // update context tables + statemaps
         for m in 0..NMODELS {
             let s = self.states[m];
@@ -630,7 +638,6 @@ impl Predictor {
             self.byte_update(byte);
             self.byte_start();
         }
-        let _ = bitpos;
     }
 }
 
@@ -646,7 +653,7 @@ pub fn compress(data: &[u8]) -> Vec<u8> {
             let bit = ((byte >> (7 - bitpos)) & 1) as u32;
             let p = pred.predict(c0, bitpos);
             enc.encode(bit, p as u32);
-            pred.update(bit, c0, bitpos);
+            pred.update(bit, c0);
             c0 = (c0 << 1) | bit;
         }
     }
@@ -665,15 +672,15 @@ pub fn decompress(comp: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
     }
     let raw_len = raw_len as usize;
     let mut out: Vec<u8> = Vec::with_capacity(raw_len.min(64 << 20));
-    let mut dec = Decoder::new(&comp[8..]);
+    let mut dec = Decoder::new(&comp[8..])?;
     let mut pred = Predictor::new();
     pred.byte_start();
     while out.len() < raw_len {
         let mut c0: u32 = 1;
         for bitpos in 0..8u32 {
             let p = pred.predict(c0, bitpos);
-            let bit = dec.decode(p as u32);
-            pred.update(bit, c0, bitpos);
+            let bit = dec.decode(p as u32)?;
+            pred.update(bit, c0);
             c0 = (c0 << 1) | bit;
         }
         out.push((c0 & 255) as u8);

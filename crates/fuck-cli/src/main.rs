@@ -23,7 +23,7 @@ fn help() -> String {
   --format <fmt>             fuck（默认）| zip | tar | tgz
   -p, --password <密码>      加密（仅 .fuck；Argon2id + XChaCha20-Poly1305）
   --strategy <s>             size（默认，FCM 上下文混合，压到最小）| fast（LZC 快速）| lzc（LZC 经典，可配 -l）| store
-  -l, --level <1-9>          压缩级别（默认 size=9, fast=3）
+  -l, --level <1-9>          压缩级别（只对 fast/lzc 与 zip/tgz 的 deflate 有效；size/store 忽略）
   x 选项:
   -C, --dir <目录>           解压目录（自动创建）
   说明: 解压按文件内容自动识别容器，不看后缀；以 '-' 开头的文件名请写成 ./-name 或放在 -- 之后。
@@ -78,7 +78,7 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
     let mut only_positional = false;
     while i < raw.len() {
         let s = &raw[i];
-        let mut next = |i: &mut usize, name: &str| -> Result<String, String> {
+        let next = |i: &mut usize, name: &str| -> Result<String, String> {
             *i += 1;
             raw.get(*i)
                 .cloned()
@@ -150,7 +150,7 @@ fn cmd_compress(a: &Args) -> Result<(), String> {
     let out: PathBuf = if let Some(o) = &a.out {
         PathBuf::from(o)
     } else {
-        let eff_fmt = fmt.or_else(|| Format::from_path(std::path::Path::new(a.out.as_deref().unwrap_or("")))).unwrap_or(Format::Fuck);
+        let eff_fmt = fmt.unwrap_or(Format::Fuck);
         let first = Path::new(&a.positional[0]);
         let base = first
             .file_name()

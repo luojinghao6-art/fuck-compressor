@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::archive::{sanitize_path, Entry};
+use crate::archive::{validate_extract_paths, Entry};
 use crate::crc::crc32;
 use crate::deflate::{deflate_compress, inflate_limited};
 use crate::format::check_decompress_budget;
@@ -186,13 +186,6 @@ fn rd_u32(d: &[u8], p: usize) -> Result<u32, String> {
     }
     Ok(u32::from_le_bytes(d[p..p + 4].try_into().unwrap()))
 }
-fn rd_u64(d: &[u8], p: usize) -> Result<u64, String> {
-    if p + 8 > d.len() {
-        return Err("zip: truncated".into());
-    }
-    Ok(u64::from_le_bytes(d[p..p + 8].try_into().unwrap()))
-}
-
 /// Look for an Info-ZIP Unicode Path extra field (0x7075) and return its valid name.
 fn unicode_path_extra(extra: &[u8], raw_name: &[u8]) -> Option<String> {
     let mut p = 0usize;
@@ -362,19 +355,12 @@ impl ZipData {
 
 pub fn zip_extract(path: &Path, outdir: &Path) -> Result<usize, String> {
     let z = zip_open(path)?;
+    let names: Vec<&str> = z.items.iter().map(|i| i.name.as_str()).collect();
+    let rels = validate_extract_paths(&names)?;
     fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
-    let mut seen = std::collections::HashSet::new();
     let mut files = 0usize;
-    for it in &z.items {
-        let rel = sanitize_path(&it.name)?;
-        let key = rel.to_string_lossy().replace('/', "\\").to_lowercase();
-        if !seen.insert(key.clone()) {
-            return Err(format!(
-                "refusing to write '{}': case-insensitive name collision with another archive entry",
-                key
-            ));
-        }
-        let dest = outdir.join(&rel);
+    for (it, rel) in z.items.iter().zip(rels.iter()) {
+        let dest = outdir.join(rel);
         if it.is_dir {
             fs::create_dir_all(&dest)
                 .map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;

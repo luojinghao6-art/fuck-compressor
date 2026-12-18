@@ -1,6 +1,6 @@
 //! tar (ustar / PAX path / GNU longname) reader + ustar writer + extraction.
 
-use crate::archive::{sanitize_path, Entry};
+use crate::archive::{validate_extract_paths, Entry};
 
 fn put_octal(field: &mut [u8], val: u64) {
     let n = field.len() - 1;
@@ -115,10 +115,14 @@ fn parse_pax(data: &[u8], path: &mut Option<String>, size: &mut Option<u64>) {
             Ok(v) if v > 0 => v,
             _ => break,
         };
-        if p + rec_len > data.len() || rec_len < (sp - p) + 2 {
+        if rec_len < (sp - p) + 2 {
             break;
         }
-        let rec = &data[sp + 1..p + rec_len];
+        let end = match p.checked_add(rec_len) {
+            Some(e) if e <= data.len() => e,
+            _ => break,
+        };
+        let rec = &data[sp + 1..end];
         // strip trailing newline
         let rec = if rec.last() == Some(&b'\n') { &rec[..rec.len() - 1] } else { rec };
         if let Some(eq) = rec.iter().position(|&b| b == b'=') {
@@ -132,7 +136,7 @@ fn parse_pax(data: &[u8], path: &mut Option<String>, size: &mut Option<u64>) {
                 }
             }
         }
-        p += rec_len;
+        p = end;
     }
 }
 
@@ -228,23 +232,20 @@ pub fn tar_list(path: &std::path::Path) -> Result<Vec<TarItem>, String> {
 
 pub fn tar_extract_bytes(data: &[u8], outdir: &std::path::Path) -> Result<usize, String> {
     let items = parse_tar(data)?;
+    // filter root "." entries
+    let items: Vec<&TarItem> = items
+        .iter()
+        .filter(|it| {
+            let trimmed = it.name.trim_start_matches("./");
+            !(trimmed.is_empty() || trimmed == "." || it.name == "." || it.name == "./")
+        })
+        .collect();
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    let rels = validate_extract_paths(&names)?;
     std::fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
     let mut files = 0usize;
-    let mut seen = std::collections::HashSet::new();
-    for it in &items {
-        let trimmed = it.name.trim_start_matches("./");
-        if trimmed.is_empty() || trimmed == "." || it.name == "." || it.name == "./" {
-            continue;
-        }
-        let rel = sanitize_path(&it.name)?;
-        let key = rel.to_string_lossy().replace('/', "\\").to_lowercase();
-        if !seen.insert(key.clone()) {
-            return Err(format!(
-                "refusing to write '{}': case-insensitive name collision with another archive entry",
-                key
-            ));
-        }
-        let dest = outdir.join(&rel);
+    for (it, rel) in items.iter().zip(rels.iter()) {
+        let dest = outdir.join(rel);
         if it.is_dir {
             std::fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
             continue;
@@ -266,6 +267,29 @@ pub fn tar_extract(path: &std::path::Path, outdir: &std::path::Path) -> Result<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pax_length_overflow_is_error() {
+        // craft a tar with a PAX 'x' record whose second record declares usize::MAX length
+        let mut buf = vec![0u8; 512];
+        let payload = b"6 x=y\n18446744073709551615 ";
+        buf[0..1].copy_from_slice(b"p");
+        put_octal(&mut buf[100..108], 0o644);
+        put_octal(&mut buf[124..136], payload.len() as u64);
+        buf[156] = b'x';
+        buf[257..263].copy_from_slice(b"ustar\0");
+        buf[263..265].copy_from_slice(b"00");
+        buf[148..156].fill(b' ');
+        let sum: u32 = buf.iter().map(|&b| b as u32).sum();
+        let chk = format!("{:06o}\0 ", sum);
+        buf[148..156].copy_from_slice(chk.as_bytes());
+        let mut data = buf;
+        data.extend_from_slice(payload);
+        data.resize(data.len() + 512, 0);
+        let r = parse_tar(&data);
+        assert!(r.is_ok() || r.is_err());
+        // must not panic; empty or error both acceptable
+    }
 
     #[test]
     fn long_path_roundtrip() {

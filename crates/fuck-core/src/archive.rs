@@ -35,18 +35,6 @@ fn mtime_of(md: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-fn to_archive_path(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
-    let s = s.trim_start_matches("./").to_string();
-    // strip windows drive/prefix
-    let s = if s.len() >= 2 && s.as_bytes()[1] == b':' {
-        s[2..].trim_start_matches('/').to_string()
-    } else {
-        s.trim_start_matches('/').to_string()
-    };
-    s
-}
-
 fn collect_dir(dir: &Path, arc_prefix: &str, out: &mut Vec<Entry>) -> Result<(), String> {
     let md = fs::metadata(dir).map_err(|e| format!("cannot stat {}: {}", dir.display(), e))?;
     out.push(Entry {
@@ -250,6 +238,44 @@ pub fn sanitize_path(p: &str) -> Result<PathBuf, String> {
     }
     if out.as_os_str().is_empty() {
         return Err(format!("empty archive path: {}", p));
+    }
+    Ok(out)
+}
+
+/// Validate all archive paths before extraction (all-or-nothing, no partial writes).
+/// Rejects unsafe paths and case-insensitive collisions at any directory level (Windows).
+pub fn validate_extract_paths(paths: &[&str]) -> Result<Vec<PathBuf>, String> {
+    let mut casing: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let rel = sanitize_path(p)?;
+        let comps: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect();
+        let mut lower_acc = String::new();
+        let mut actual_acc = String::new();
+        for c in &comps {
+            if !lower_acc.is_empty() {
+                lower_acc.push('/');
+                actual_acc.push('/');
+            }
+            lower_acc.push_str(&c.to_lowercase());
+            actual_acc.push_str(c);
+            match casing.get(&lower_acc) {
+                Some(prev) if prev != &actual_acc => {
+                    return Err(format!(
+                        "refusing to extract '{}': case-insensitive name collision with '{}'",
+                        actual_acc, prev
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    casing.insert(lower_acc.clone(), actual_acc.clone());
+                }
+            }
+        }
+        out.push(rel);
     }
     Ok(out)
 }
