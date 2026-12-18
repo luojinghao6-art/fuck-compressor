@@ -1,0 +1,12 @@
+[package]
+name = "fuck-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "fuck"
+path = "src/main.rs"
+
+[dependencies]
+fuck-core = { path = "../fuck-core" }
