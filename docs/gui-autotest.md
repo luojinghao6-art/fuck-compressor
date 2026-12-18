@@ -24,7 +24,7 @@ Add-Content ctl\cmd.txt 'screenshot|shot1.png'
 | `select|<row_index>` | 选中第 row 行并触发预览 |
 | `add|<path1>|<path2>...` | 打开「新建压缩包」对话框（等价于选好输入后） |
 | `fmt|<0|1|2>` | 对话框中切换格式 .fuck / zip / tar.gz |
-| `strat|<0|1|2>` | 切换压缩方式 标准 / 快 / 不压缩 |
+| `strat|<0|1|2|3>` | 切换压缩方式 均衡(FCM-Lite，默认) / 极限(FCM) / 快(LZC) / 不压缩 |
 | `out|<path>` | 设置输出路径 |
 | `pw|on` / `pw|off` / `pw|set|<pw>|<pw2>` | 加密开关 / 设置密码及确认 |
 | `go` | 点「开始压缩」（含空路径/空密码/两次不一致校验） |

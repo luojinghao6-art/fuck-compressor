@@ -6,6 +6,7 @@ pub mod crc;
 pub mod crypto;
 pub mod deflate;
 pub mod fcm;
+pub mod fcm_lite;
 pub mod format;
 pub mod gzip;
 pub mod lzc;
@@ -321,6 +322,45 @@ enum ReaderInner {
     Tar { data: Vec<u8> },
 }
 
+/// Incremental decoder for the two context-mixing codecs (full FCM / FCM-Lite).
+enum ActiveFcm {
+    Full(fcm::PartialFcm),
+    Lite(fcm_lite::PartialFcmLite),
+}
+
+impl ActiveFcm {
+    fn raw_len(&self) -> usize {
+        match self {
+            ActiveFcm::Full(p) => p.raw_len(),
+            ActiveFcm::Lite(p) => p.raw_len(),
+        }
+    }
+    fn produced_len(&self) -> usize {
+        match self {
+            ActiveFcm::Full(p) => p.produced_len(),
+            ActiveFcm::Lite(p) => p.produced_len(),
+        }
+    }
+    fn ensure_cb(&mut self, target: usize, cb: &mut dyn FnMut(usize, usize) -> bool) -> Result<bool, String> {
+        match self {
+            ActiveFcm::Full(p) => p.ensure_cb(target, cb),
+            ActiveFcm::Lite(p) => p.ensure_cb(target, cb),
+        }
+    }
+    fn slice(&self, start: usize, end: usize) -> Result<&[u8], String> {
+        match self {
+            ActiveFcm::Full(p) => p.slice(start, end),
+            ActiveFcm::Lite(p) => p.slice(start, end),
+        }
+    }
+    fn into_data(self) -> Vec<u8> {
+        match self {
+            ActiveFcm::Full(p) => p.into_data(),
+            ActiveFcm::Lite(p) => p.into_data(),
+        }
+    }
+}
+
 struct FuckLazy {
     entries: Vec<archive::Entry>,
     blob: Vec<u8>,
@@ -328,8 +368,8 @@ struct FuckLazy {
     seg_starts: Vec<u64>,
     /// Fully decoded segment cache (LZC segments and FCM segments that have been decoded to the end).
     decoded: Vec<Option<Vec<u8>>>,
-    /// The FCM segment currently being decoded incrementally (one at a time to bound memory).
-    active: Option<(usize, fcm::PartialFcm)>,
+    /// The FCM/FCM-Lite segment currently being decoded incrementally (one at a time).
+    active: Option<(usize, ActiveFcm)>,
 }
 
 impl FuckLazy {
@@ -386,12 +426,16 @@ impl FuckLazy {
                 self.decoded[si] = Some(d);
                 Ok(Some(out))
             }
-            format::CODEC_FCM => {
+            format::CODEC_FCM | format::CODEC_FCM_LITE => {
                 let need = off + len;
                 let same = matches!(&self.active, Some((a, _)) if *a == si);
                 if !same {
                     let piece = &self.blob[seg.comp_off..seg.comp_off + seg.comp_len];
-                    let pf = fcm::PartialFcm::new(piece)?;
+                    let pf = if seg.codec == format::CODEC_FCM {
+                        ActiveFcm::Full(fcm::PartialFcm::new(piece)?)
+                    } else {
+                        ActiveFcm::Lite(fcm_lite::PartialFcmLite::new(piece)?)
+                    };
                     if pf.raw_len() as u64 != seg.raw_len {
                         return Err("fuck: segment raw length mismatch".into());
                     }
@@ -468,7 +512,7 @@ impl FuckLazy {
             let seg_start = self.seg_starts[si];
             let seg_end = seg_start.saturating_add(seg.raw_len);
             let take_end = end.min(seg_end);
-            if seg.codec == format::CODEC_FCM && self.decoded[si].is_none() {
+            if matches!(seg.codec, format::CODEC_FCM | format::CODEC_FCM_LITE) && self.decoded[si].is_none() {
                 let need = (take_end - seg_start) as usize;
                 let produced = match &self.active {
                     Some((a, pf)) if *a == si => pf.produced_len(),

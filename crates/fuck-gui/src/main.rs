@@ -451,8 +451,9 @@ impl FuckApp {
             _ => Format::TarGz,
         };
         let strat = match d.strat_idx {
-            0 => Strategy::Size,
-            1 => Strategy::Fast,
+            0 => Strategy::Balanced,
+            1 => Strategy::Size,
+            2 => Strategy::Fast,
             _ => Strategy::Store,
         };
         let out = PathBuf::from(d.out_path.trim());
@@ -1475,7 +1476,7 @@ impl FuckApp {
             "strat" if parts.len() >= 2 => {
                 if let Modal::Compress(d) = &mut self.modal {
                     if let Ok(v) = parts[1].parse::<usize>() {
-                        if v <= 2 {
+                        if v <= 3 {
                             d.strat_idx = v;
                         }
                     }
@@ -2191,12 +2192,14 @@ impl FuckApp {
                             egui::ComboBox::from_id_salt("strat")
                                 .width(260.0)
                                 .selected_text(
-                                    ["标准 · 体积最小（推荐）", "快一点（LZC）", "不压缩（仅打包）"][d.strat_idx],
+                                    ["均衡 · 速度快（推荐）", "极限 · 体积最小（FCM）", "快一点（LZC）", "不压缩（仅打包）"]
+                                        [d.strat_idx.min(3)],
                                 )
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut d.strat_idx, 0, "标准 · 体积最小（推荐）");
-                                    ui.selectable_value(&mut d.strat_idx, 1, "快一点（LZC）");
-                                    ui.selectable_value(&mut d.strat_idx, 2, "不压缩（仅打包）");
+                                    ui.selectable_value(&mut d.strat_idx, 0, "均衡 · 速度快（推荐）");
+                                    ui.selectable_value(&mut d.strat_idx, 1, "极限 · 体积最小（FCM）");
+                                    ui.selectable_value(&mut d.strat_idx, 2, "快一点（LZC）");
+                                    ui.selectable_value(&mut d.strat_idx, 3, "不压缩（仅打包）");
                                 });
                             ui.end_row();
 

@@ -14,6 +14,7 @@ use crate::crypto::{
 };
 use crate::deflate::inflate_limited;
 use crate::fcm;
+use crate::fcm_lite;
 use crate::lzc;
 
 pub const MAGIC: [u8; 4] = *b"FUCK";
@@ -26,6 +27,7 @@ pub const CODEC_LZC: u8 = 1;
 pub const CODEC_DEFLATE: u8 = 2;
 pub const CODEC_FCM: u8 = 3;
 pub const CODEC_MIXED: u8 = 4; // payload is a sequence of independently compressed segments
+pub const CODEC_FCM_LITE: u8 = 5; // faster bucketized CM variant ("balanced" tier)
 
 const FLAG_ENCRYPTED: u8 = 1;
 
@@ -44,6 +46,7 @@ pub fn codec_name(c: u8) -> &'static str {
         CODEC_DEFLATE => "deflate",
         CODEC_FCM => "fcm",
         CODEC_MIXED => "mixed",
+        CODEC_FCM_LITE => "fcm-lite",
         _ => "unknown",
     }
 }
@@ -74,9 +77,10 @@ pub fn check_index_budget(comp_len: u64, raw_len: u64) -> Result<(), String> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Strategy {
-    Size,  // FCM context-mixing (best ratio)
-    Fast,  // LZC level 3
-    Lzc,   // LZC at requested level (default 9)
+    Size,     // FCM context-mixing (best ratio)
+    Balanced, // FCM-Lite: bucketized smaller-table CM, several times faster
+    Fast,     // LZC level 3
+    Lzc,      // LZC at requested level (default 9)
     Store,
 }
 
@@ -84,15 +88,20 @@ impl Strategy {
     pub fn parse(s: &str) -> Result<Strategy, String> {
         match s.to_ascii_lowercase().as_str() {
             "size" | "auto" | "best" | "fcm" => Ok(Strategy::Size),
+            "balanced" | "balance" | "bal" | "lite" | "fcm-lite" => Ok(Strategy::Balanced),
             "fast" => Ok(Strategy::Fast),
             "lzc" | "lz" => Ok(Strategy::Lzc),
             "store" | "none" => Ok(Strategy::Store),
-            _ => Err(format!("unknown strategy: {} (use size|fast|lzc|store)", s)),
+            _ => Err(format!(
+                "unknown strategy: {} (use size|balanced|fast|lzc|store)",
+                s
+            )),
         }
     }
     pub fn label(&self) -> &'static str {
         match self {
             Strategy::Size => "size",
+            Strategy::Balanced => "balanced",
             Strategy::Fast => "fast",
             Strategy::Lzc => "lzc",
             Strategy::Store => "store",
@@ -425,7 +434,7 @@ fn check_segments_budget(table: &[(u8, u64, u64)], total_raw: u64) -> Result<(),
                 comp_store = comp_store.saturating_add(comp);
             }
             CODEC_LZC => comp_lzc = comp_lzc.saturating_add(comp),
-            CODEC_FCM => {
+            CODEC_FCM | CODEC_FCM_LITE => {
                 comp_fcm = comp_fcm.saturating_add(comp);
                 raw_fcm = raw_fcm.saturating_add(raw);
             }
@@ -459,6 +468,7 @@ fn decompress_codec(codec: u8, comp: &[u8], raw_len: u64) -> Result<Vec<u8>, Str
         CODEC_LZC => lzc::decompress(comp, raw_len),
         CODEC_DEFLATE => inflate_limited(comp, raw_len),
         CODEC_FCM => fcm::decompress(comp, raw_len),
+        CODEC_FCM_LITE => fcm_lite::decompress(comp, raw_len),
         _ => Err(format!("fuck: unknown codec {}", codec)),
     }
 }
@@ -619,6 +629,31 @@ fn compress_segment(
                 (Some(fc), _) => (CODEC_FCM, fc),
                 (None, Some(lz)) => (CODEC_LZC, lz),
                 (None, None) => (CODEC_STORE, data.to_vec()),
+            };
+            if best.1.len() < data.len() {
+                best
+            } else {
+                (CODEC_STORE, data.to_vec())
+            }
+        }
+        Strategy::Balanced => {
+            if looks_incompressible(data) {
+                cb(data.len());
+                return (CODEC_STORE, data.to_vec());
+            }
+            let _ = level_override;
+            let lite = fcm_lite::compress_cb(data, &mut |p| cb(p));
+            // Cheap LZC-1 probe: for very repetitive data LZC still wins, compare with LZC-9 then.
+            let lz1 = lzc::compress(data, 1);
+            let lz9 = if (lz1.len() as f64) <= (lite.len() as f64) * 1.05 {
+                Some(lzc::compress_cb(data, 9, &mut |p| cb(p)))
+            } else {
+                None
+            };
+            cb(data.len());
+            let best = match lz9 {
+                Some(lz) if lz.len() < lite.len() => (CODEC_LZC, lz),
+                _ => (CODEC_FCM_LITE, lite),
             };
             if best.1.len() < data.len() {
                 best
@@ -813,7 +848,7 @@ pub fn parse_segment_table(comp: &[u8], expected_raw: u64) -> Result<Vec<Payload
         let raw_len = u64::from_le_bytes(comp[tp + 1..tp + 9].try_into().unwrap());
         let comp_len = u64::from_le_bytes(comp[tp + 9..tp + 17].try_into().unwrap());
         tp += 17;
-        if codec != CODEC_STORE && codec != CODEC_LZC && codec != CODEC_FCM {
+        if codec != CODEC_STORE && codec != CODEC_LZC && codec != CODEC_FCM && codec != CODEC_FCM_LITE {
             return Err(format!("fuck: unsupported segment codec {}", codec));
         }
         sum_raw = sum_raw
@@ -1196,31 +1231,87 @@ impl Parsed {
         let blob = &self.data[self.payload_start..];
         let comp: Vec<u8> = if let Some(dek) = &self.key {
             let mut pay_key = derive_subkey(dek, b"FUCK-PAYLOAD-v1");
+            let nonce_prefix = self.hdr.nonce_prefix;
+            let body_hash = self.body_hash;
             let chunk_size = self.hdr.chunk_size as usize;
             let comp_len = self.hdr.payload_comp_len as usize;
             let total_chunks = chunk_count(comp_len as u64, self.hdr.chunk_size) as usize;
-            let mut out = Vec::with_capacity(comp_len.min(256 << 20));
-            let mut pos = 0usize;
-            for i in 0..total_chunks {
-                let plain_len = chunk_size.min(comp_len - i * chunk_size);
-                let ct_len = plain_len + 16;
-                if pos
-                    .checked_add(ct_len)
-                    .map(|e| e > blob.len())
-                    .unwrap_or(true)
-                {
-                    return Err("fuck: payload truncated".into());
+            let expected_blob = comp_len
+                .checked_add(total_chunks.checked_mul(16).ok_or_else(|| "fuck: payload size overflow".to_string())?)
+                .ok_or_else(|| "fuck: payload size overflow".to_string())?;
+            if blob.len() != expected_blob {
+                pay_key.zeroize();
+                return Err(if blob.len() < expected_blob {
+                    "fuck: payload truncated".into()
+                } else {
+                    "fuck: trailing payload bytes".into()
+                });
+            }
+            // Chunks are independent (own nonce/AAD): decrypt them in parallel into disjoint
+            // byte ranges of one preallocated output buffer.
+            let mut out: Vec<u8> = vec![0u8; comp_len];
+            let nthreads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
+                .min(total_chunks.max(1));
+            let decrypt_range = |out_slice: &mut [u8], first: usize, last: usize, first_byte: usize| -> Result<(), String> {
+                let mut pos = first_byte;
+                for i in first..last {
+                    let plain_len = chunk_size.min(comp_len - i * chunk_size);
+                    let ct_len = plain_len + 16;
+                    let end = pos
+                        .checked_add(ct_len)
+                        .ok_or_else(|| "fuck: payload offset overflow".to_string())?;
+                    let nonce = chunk_nonce(&nonce_prefix, i as u64);
+                    let aad = make_aad(&body_hash, b"PAY", i as u64, total_chunks as u64);
+                    let pt = open(&pay_key, &nonce, &aad, &blob[pos..end])?;
+                    let off = pos - first_byte;
+                    if off + pt.len() > out_slice.len() {
+                        return Err("fuck: payload length overflow".into());
+                    }
+                    out_slice[off..off + pt.len()].copy_from_slice(&pt);
+                    pos = end;
                 }
-                let nonce = chunk_nonce(&self.hdr.nonce_prefix, i as u64);
-                let aad = make_aad(&self.body_hash, b"PAY", i as u64, total_chunks as u64);
-                let pt = open(&pay_key, &nonce, &aad, &blob[pos..pos + ct_len])?;
-                out.extend_from_slice(&pt);
-                pos += ct_len;
+                Ok(())
+            };
+            if nthreads <= 1 || total_chunks <= 1 {
+                decrypt_range(&mut out, 0, total_chunks, 0)?;
+            } else {
+                let chunks_per = (total_chunks + nthreads - 1) / nthreads;
+                let mut bounds: Vec<(usize, usize, usize)> = Vec::with_capacity(nthreads);
+                for t in 0..nthreads {
+                    let first = t * chunks_per;
+                    if first >= total_chunks {
+                        break;
+                    }
+                    let last = ((t + 1) * chunks_per).min(total_chunks);
+                    bounds.push((first, last, first * chunk_size));
+                }
+                let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+                let mut rest: &mut [u8] = out.as_mut_slice();
+                std::thread::scope(|scope| {
+                    for &(first, last, first_byte) in &bounds {
+                        let last_byte = (last * chunk_size).min(comp_len);
+                        let (slice, tail) = rest.split_at_mut(last_byte - first_byte);
+                        rest = tail;
+                        let first_err = &first_err;
+                        scope.spawn(move || {
+                            if let Err(e) = decrypt_range(slice, first, last, first_byte) {
+                                let mut fe = first_err.lock().unwrap();
+                                if fe.is_none() {
+                                    *fe = Some(e);
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(e) = first_err.into_inner().unwrap() {
+                    pay_key.zeroize();
+                    return Err(e);
+                }
             }
             pay_key.zeroize();
-            if pos != blob.len() {
-                return Err("fuck: trailing payload bytes".into());
-            }
             out
         } else {
             blob.to_vec()
@@ -1606,6 +1697,7 @@ mod tests {
     #[test]
     fn plain_size() {
         roundtrip("plain_size", None, Strategy::Size);
+        roundtrip("plain_balanced", None, Strategy::Balanced);
         roundtrip("plain_fast", None, Strategy::Fast);
         roundtrip("plain_store", None, Strategy::Store);
     }

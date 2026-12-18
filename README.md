@@ -7,11 +7,12 @@ Rust 自研压缩引擎 + `.fuck` 原生容器 + zip / tar / tar.gz 兼容读写
 - **FCM（主力，默认 size 策略）**：自研 bit-level 上下文混合 codec（`crates/fuck-core/src/fcm.rs`，全定点整数、跨平台逐位一致）。
   - 字节边界上下文（12 路）：order 0/1/2/3/4/6/8 哈希上下文 + word 模型 + 4 个稀疏上下文（(-2,-4)、(-1,-3)、(-1,-4)、(-2,-3,-5)）+ match 模型（8 字节哈希、4 字节回验、长度桶）
   - 每 bit：256 状态非平稳 bit-history 表 → 每模型独立 StateMap（22-bit 概率+计数）→ stretch → logistic mixer（32 组：bitpos × match 状态）→ 2 级 APM/SSE → 12-bit 二进制算术编码
-  - 内存：每实例约 50 MB 固定表（46 MB 上下文/匹配表 + 约 4.3 MB APM2）+ 历史缓冲（=输入大小）；单线程速度约 0.15–0.35 MB/s（大表随机访问受缓存影响大；本机实测文本 ~0.16–0.33 MB/s、随机/二进制 ~0.13 MB/s）
+  - 内存：每实例约 50 MB 固定表（46 MB 上下文/匹配表 + 约 4.3 MB APM2）+ 历史缓冲（=输入大小）；单线程速度约 0.15–0.5 MB/s（大表随机访问受缓存/电源状态影响大）
+- **FCM-Lite（`fcm_lite.rs`，codec id=5，`balanced` 策略 / GUI 默认「均衡」）**：同一套 bit-history→StateMap→mixer→2 级 APM→算术编码，但 6 个哈希上下文（order 1/2/3/4/6/word）+ order0 直表 + match，上下文表改为 **16 字节哈希桶（1 校验字节 + 15 个 nibble 树状态）**，每 nibble 每上下文只随机访问一次（不再每 bit 一次），表缩小到 ~8 MB（6 个上下文表 5.6MB + match 2MB + APM2 0.5MB）。实测比 FCM **快 2.5–3×**（压缩与解压同速），体积约大 **1%（8MB 源码 9.41%→9.51%）到 5–7%（小文件/二进制）**。
 - **BCJ 预处理**：自研可逆 x86/x64 near-call/jmp 地址归一化滤波器（`bcj.rs`），对 PE/ELF x86 可执行文件按文件自动启用，记录在索引条目的 filter 字段；实测 3 个 System32 exe 省 0.4–3.6%。
 - **LZC**：自研 LZ77（hash-chain + lazy）+ 自适应二进制 range coder。`fast` / `lzc` 策略使用。
 - **DEFLATE**：自研 RFC1951 编码器（动态/固定 Huffman + stored，package-merge 长度受限 Huffman）+ 解码器，用于 zip / tar.gz 兼容。
-- **gzip / CRC32**：自研。加密与哈希用 RustCrypto `chacha20poly1305` + `argon2` + `sha2`（自动走 CPU SHA-NI）+ `getrandom` + `zeroize`（仅 5 个直接依赖，全部 MIT/Apache/BSD）。
+- **gzip / CRC32**：自研。加密/哈希/校验用 RustCrypto `chacha20poly1305` + `argon2` + `sha2`（自动走 CPU SHA-NI）+ `crc32fast`（PCLMULQDQ）+ `getrandom` + `zeroize`（仅 6 个直接依赖，全部 MIT/Apache/BSD）。
 - **ZIP / tar**：自研容器读写（读支持 PAX path / GNU LongLink / Info-ZIP 0x7075 Unicode 文件名）。
 
 ## `.fuck` 格式（v0.4：version=3，头 286 字节，分段 payload）
@@ -28,7 +29,7 @@ Rust 自研压缩引擎 + `.fuck` 原生容器 + zip / tar / tar.gz 兼容读写
           → 段表 [u32 n][codec,raw_len,comp_len]*n 置于压缩数据前 → 分 1MiB 块 AEAD 加密（有密码时）
 ```
 
-- codec id：0=store，1=lzc，2=deflate，3=fcm，4=mixed（payload 分段）；filter：0=none，1=x86 BCJ。
+- codec id：0=store，1=lzc，2=deflate，3=fcm，4=mixed（payload 分段），5=fcm-lite（均衡快档）；filter：0=none，1=x86 BCJ。
 - 密码模式：Argon2id(64MiB, t=3, p=1) → KEK；随机 DEK 被 KEK 包裹（随机 24B wrap nonce）；索引/载荷各用 DEK 的 HMAC 派生子密钥。
 - 每块 nonce = prefix(8)+块号(8)+0(8)；AAD = sha256(头 body) || kind || 块号 || 总块数；未加密头内未用字段须为规范 0。
 - 解压校验：头 sha256、AEAD tag、索引/载荷压缩数据 sha256、每文件 CRC32 + SHA-256（对解 filter 后的原始数据）。
@@ -49,8 +50,9 @@ fuck --version | -V | -h | --help
   -o, --output <路径>     输出文件（默认 第一个输入名.<格式>，已有同名文件会被覆盖）
   --format <fmt>          fuck（默认）| zip | tar | tgz
   -p, --password <密码>   加密（仅 .fuck；Argon2id + XChaCha20-Poly1305）
-  --strategy <s>          size（默认，取 LZC-9 与 FCM 中较小者，通常为 FCM）
-                          | fast（LZC 级别 3）| lzc（LZC，可配 -l，默认 9）| store（不压）
+  --strategy <s>          size（默认，取 LZC-9 与 FCM 中较小者，通常为 FCM；体积最小）
+                          | balanced（FCM-Lite：快 2.5-3 倍，体积大 1-7%）| fast（LZC 级别 3）
+                          | lzc（LZC，可配 -l，默认 9）| store（不压）
   -l, --level <1-9>       只对 fast/lzc 策略与 zip/tgz 的 deflate 有效（size/store 忽略）
   以 '-' 开头的文件名用 ./-name 或放在 -- 之后
 ```
@@ -79,10 +81,20 @@ python scripts/cross_check.py D:/claude/fuck/target/release/fuck.exe
 python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 ```
 
+## FCM vs FCM-Lite 实测（本机 i7-13650HX，电池省电模式下数值会整体变慢，括号为相对倍率）
+
+| 样本 | FCM 体积 / 耗时 | FCM-Lite 体积 / 耗时 | 体积变化 | 速度 |
+|---|---|---|---|---|
+| 8 MB 源码（2×4MiB 并行） | 789,185 B (9.41%) / 压 5.37s，解 5.21s | 797,453 B (9.51%) / 压 1.94s，解 1.97s | +1.05% | 2.7× |
+| 355 KB 源码（单线程） | 58,281 B (16.39%) / 526ms | 61,069 B (17.18%) / 175ms | +4.8% | 3.0× |
+| 710 KB PE exe（单线程） | 279,659 B (37.13%) / 1293ms | 298,887 B (39.68%) / 409ms | +6.9% | 3.2× |
+
+其它提速：payload 加密块并行解密（1MiB 块各自 nonce/AAD，最多 8 线程原地写入预分配缓冲）；CRC32 换 `crc32fast`（硬件加速）；整包解压各段并行（FCM/FCM-Lite/LZC/store 段互不依赖）。详细见 `docs/fcm-lite-benchmark.md`。
+
 ## 已知限制（v0.4）
 
 - 内存：整包读入内存；分段后单段 ≤16MiB。20MB 文本分 16+4MiB 两段实测：压缩峰值 ~116MB、解压 ~90MB；fast/lzc 解压峰值约 40MB；store 大文件峰值约 5×输入（多份拷贝）。绝对解压上限 4GiB（>4GiB 的单归档不支持）。
-- 速度：FCM 约 0.4–0.6 MB/s（3MB 语料独立运行约 4.4–7.2s，视负载）；12 路模型比 v2 的 7 路慢约 1.5 倍。
+- 速度：FCM 单线程约 0.15–0.5 MB/s（随电源模式波动极大，电池"办公"计划可能比插电慢数倍）；FCM-Lite 约快 2.5–3×。极限 16MiB 旧段内部是串行算术编码，无法再并行。
 - BCJ 只对 x86/x64 PE/ELF 文件生效（ARM64、RISC-V 未做）；对无法归类为 exe 的裸二进制流不生效。
 - 小归档：`.fuck` 固定头 286B + 索引约 80B/条目（单文件约 360–400B），条目多时索引随之增长；~100KB 以下 FCM 收益有限。
 - 分段按文件边界（顺序为按扩展名排序后的固实流）：一个文件内部若前半随机后半文本仍是同一段；不可压数据是独立文件时才单独 store。
@@ -95,6 +107,7 @@ python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 - v0.1.0 / v0.2.x 旧 `.fuck` 存档均不兼容。
 
 ## 变更记录
+- v0.4.0（性能）：新增 FCM-Lite（codec 5，balanced 策略，GUI 默认均衡档）；并行解密；CRC32 硬件加速；FCM 热路径优化（常量表/扁平 StateMap/倒数表）。
 - v0.4.0：payload 分段（version=3，payload_codec=4 mixed）：按文件边界识别不可压文件单独 store 段，可压段各自选 min(FCM, LZC-9)；二进制目录 95.7%→93.7%（比 v0.3 省 2.1%）；旧 version=2 存档明确提示不兼容；mixed_incompressible_segments 回归测试。
 - v0.3.0：FCM 加 order-8 + 4 个稀疏上下文（二进制 -4.3%，文本 -0.5~1%）；新增自研 x86 BCJ 预处理（按文件自动检测，索引入 filter 字段，格式 version=2）；旧版存档明确报错。
 - v0.2.0：新增自研 FCM；size 取 LZC/FCM 较小者；新增 lzc 策略。

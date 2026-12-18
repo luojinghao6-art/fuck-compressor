@@ -1,48 +1,25 @@
 //! Self-contained checksums / hashes: CRC32 (IEEE, for zip/gzip) and SHA-256, HMAC-SHA256, PBKDF2.
 
-const CRC_TABLE: [u32; 256] = {
-    let mut t = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            j += 1;
-        }
-        t[i] = c;
-        i += 1;
-    }
-    t
-};
-
+// CRC32 (IEEE) is provided by `crc32fast` (PCLMULQDQ/SIMD accelerated on x86).
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = CRC_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    !crc
+    crc32fast::hash(data)
 }
 
 /// Incremental CRC32.
 #[derive(Clone)]
 pub struct Crc32 {
-    state: u32,
+    hasher: crc32fast::Hasher,
 }
 
 impl Crc32 {
     pub fn new() -> Self {
-        Crc32 { state: 0xFFFF_FFFF }
+        Crc32 { hasher: crc32fast::Hasher::new() }
     }
     pub fn update(&mut self, data: &[u8]) {
-        let mut crc = self.state;
-        for &b in data {
-            crc = CRC_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-        }
-        self.state = crc;
+        self.hasher.update(data);
     }
     pub fn finalize(&self) -> u32 {
-        self.state ^ 0xFFFF_FFFF
+        self.hasher.clone().finalize()
     }
 }
 
