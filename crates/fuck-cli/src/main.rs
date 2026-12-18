@@ -12,21 +12,21 @@ fn help() -> String {
         r#"fuck {ver} - 自研压缩引擎 Fuck压缩 (.fuck 原生格式，兼容 zip / tar / tar.gz)
 
 用法:
-  fuck c <输入...> [-o 输出] [--format fuck|zip|tar|tgz] [-p 密码] [--strategy size|fast|store] [-l 1-9]
-      压缩文件或目录。默认输出 .fuck 格式，策略 size（压到最小）。
-  fuck x <压缩包> [-C 输出目录] [-p 密码]
-      解压。自动按文件内容识别 fuck / zip / tar / tar.gz，不看后缀。
-  fuck t <压缩包> [-p 密码]
-      列出压缩包内容。
-  fuck i <压缩包>
-      查看 .fuck 头部信息（不涉及解密）。
-  fuck --version | -h | --help
+  fuck c <输入...> [选项]                压缩（别名 compress / create）
+  fuck x <压缩包> [-C 目录] [-p 密码]    解压，默认解到当前目录（别名 e / extract / decompress）
+  fuck t <压缩包> [-p 密码]              列出内容（别名 list）
+  fuck i <压缩包>                        查看 .fuck 头部信息（别名 info）
+  fuck --version | -V | -h | --help
 
-示例:
-  fuck c mydir                 -> mydir.fuck
-  fuck c a.txt b.txt --format zip -o out.zip
-  fuck c mydir -p secret -o mydir.fuck
-  fuck x mydir.fuck -C out
+压缩选项:
+  -o, --output <路径>        输出文件（默认 第一个输入名.<格式>，已有同名文件会被覆盖）
+  --format <fmt>             fuck（默认）| zip | tar | tgz
+  -p, --password <密码>      加密（仅 .fuck；Argon2id + XChaCha20-Poly1305）
+  --strategy <s>             size（默认，压到最小）| fast | store
+  -l, --level <1-9>          压缩级别（默认 size=9, fast=3）
+  x 选项:
+  -C, --dir <目录>           解压目录（自动创建）
+  说明: 解压按文件内容自动识别容器，不看后缀；以 '-' 开头的文件名请写成 ./-name 或放在 -- 之后。
 "#,
         ver = VERSION
     )
@@ -42,6 +42,14 @@ fn human(n: u64) -> String {
     } else {
         format!("{:.2} GiB", n as f64 / (1024.0 * 1024.0 * 1024.0))
     }
+}
+
+fn parse_level(v: &str) -> Result<u32, String> {
+    let n: u32 = v.parse().map_err(|_| format!("无效级别: {}", v))?;
+    if !(1..=9).contains(&n) {
+        return Err(format!("无效级别: {} (级别范围 1-9)", v));
+    }
+    Ok(n)
 }
 
 struct Args {
@@ -67,6 +75,7 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
         level: None,
     };
     let mut i = 0usize;
+    let mut only_positional = false;
     while i < raw.len() {
         let s = &raw[i];
         let mut next = |i: &mut usize, name: &str| -> Result<String, String> {
@@ -75,7 +84,18 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
                 .cloned()
                 .ok_or_else(|| format!("选项 {} 缺少参数", name))
         };
-        if s == "-h" || s == "--help" {
+        if only_positional {
+            if a.cmd.is_empty() {
+                a.cmd = s.clone();
+            } else {
+                a.positional.push(s.clone());
+            }
+            i += 1;
+            continue;
+        }
+        if s == "--" {
+            only_positional = true;
+        } else if s == "-h" || s == "--help" {
             a.cmd = "help".into();
         } else if s == "-V" || s == "--version" {
             a.cmd = "version".into();
@@ -85,10 +105,6 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
             a.out = Some(v.to_string());
         } else if s == "-C" || s == "--dir" {
             a.dir = Some(next(&mut i, s)?);
-        } else if let Some(v) = s.strip_prefix("-C") {
-            if !v.is_empty() {
-                a.dir = Some(v.to_string());
-            }
         } else if s == "-p" || s == "--password" {
             a.password = Some(next(&mut i, s)?);
         } else if let Some(v) = s.strip_prefix("--password=") {
@@ -103,9 +119,9 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
             a.strategy = Some(v.to_string());
         } else if s == "-l" || s == "--level" {
             let v = next(&mut i, s)?;
-            a.level = Some(v.parse::<u32>().map_err(|_| format!("无效级别: {}", v))?);
+            a.level = Some(parse_level(&v)?);
         } else if let Some(v) = s.strip_prefix("--level=") {
-            a.level = Some(v.parse::<u32>().map_err(|_| format!("无效级别: {}", v))?);
+            a.level = Some(parse_level(v)?);
         } else if s.starts_with('-') && s.len() > 1 {
             return Err(format!("未知选项: {}", s));
         } else if a.cmd.is_empty() {
@@ -184,7 +200,13 @@ fn cmd_compress(a: &Args) -> Result<(), String> {
 
 fn cmd_extract(a: &Args) -> Result<(), String> {
     let arc = a.positional.first().ok_or_else(|| "缺少压缩包路径".to_string())?;
-    let outdir = PathBuf::from(a.dir.clone().unwrap_or_else(|| ".".to_string()));
+    if a.positional.len() > 1 {
+        return Err(format!("多余的参数: {}", a.positional[1..].join(" ")));
+    }
+    let outdir = match a.dir.as_deref() {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => PathBuf::from("."),
+    };
     let sum = extract(std::path::Path::new(arc), &outdir, a.password.as_deref())?;
     println!(
         "解压完成: {} [{}] -> {}  ({} 个文件)",
@@ -198,6 +220,9 @@ fn cmd_extract(a: &Args) -> Result<(), String> {
 
 fn cmd_list(a: &Args) -> Result<(), String> {
     let arc = a.positional.first().ok_or_else(|| "缺少压缩包路径".to_string())?;
+    if a.positional.len() > 1 {
+        return Err(format!("多余的参数: {}", a.positional[1..].join(" ")));
+    }
     let (fmt, items) = list(std::path::Path::new(arc), a.password.as_deref())?;
     println!("格式: {}  条目数: {}", fmt.label(), items.len());
     let total: u64 = items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
@@ -218,6 +243,9 @@ fn cmd_list(a: &Args) -> Result<(), String> {
 
 fn cmd_info(a: &Args) -> Result<(), String> {
     let arc = a.positional.first().ok_or_else(|| "缺少压缩包路径".to_string())?;
+    if a.positional.len() > 1 {
+        return Err(format!("多余的参数: {}", a.positional[1..].join(" ")));
+    }
     let p = std::path::Path::new(arc);
     let head = {
         use std::io::Read;
@@ -262,7 +290,10 @@ fn cmd_info(a: &Args) -> Result<(), String> {
 }
 
 fn run() -> Result<(), String> {
-    let raw: Vec<String> = env::args().skip(1).collect();
+    let raw: Vec<String> = env::args_os()
+        .skip(1)
+        .map(|s| s.to_string_lossy().to_string())
+        .collect();
     if raw.is_empty() {
         print!("{}", help());
         return Ok(());

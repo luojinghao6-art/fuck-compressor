@@ -262,7 +262,7 @@ pub fn decompress(comp: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
         return Err(format!("lzc: declared size {} exceeds limit", raw_len));
     }
     let raw_len = raw_len as usize;
-    let mut out: Vec<u8> = Vec::with_capacity(raw_len.min(1 << 30));
+    let mut out: Vec<u8> = Vec::with_capacity(raw_len.min(64 << 20));
     let mut rd = RangeDecoder::new(&comp[8..]);
     let mut pr = Probs::new();
     let mut prev_type = 0usize;
@@ -303,13 +303,13 @@ pub fn decompress(comp: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
                 let lclass = len_val.min(3);
                 let nbits =
                     decode_tree(&mut rd, &mut pr.dist_nbits[lclass * 32..lclass * 32 + 32], 5);
-                if nbits == 0 || nbits > 26 {
+                if nbits == 0 || nbits > 27 {
                     return Err("lzc: bad distance code".into());
                 }
                 let extra = rd.decode_direct(nbits - 1);
-                let d = (1u32 << (nbits - 1)) + extra;
-                dist = d as usize;
-                if dist == 0 || dist > pos {
+                let d = ((1u32 << (nbits - 1)) + extra) as usize;
+                dist = d;
+                if dist == 0 || dist > pos || dist > MAX_DIST {
                     return Err("lzc: distance out of range".into());
                 }
                 last_dist = dist;

@@ -92,24 +92,32 @@ fn collect_dir(dir: &Path, arc_prefix: &str, out: &mut Vec<Entry>) -> Result<(),
 }
 
 /// Collect input paths into entries. Returns entries sorted by path; file data loaded in memory.
+/// Top-level name collisions between inputs are auto-renamed ("name (2)") instead of dropping data.
 pub fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<Entry>, String> {
     if inputs.is_empty() {
         return Err("no input files".into());
     }
     let mut out: Vec<Entry> = Vec::new();
+    let mut used_top: Vec<String> = Vec::new();
     for inp in inputs {
         let md = fs::symlink_metadata(inp).map_err(|e| format!("cannot stat {}: {}", inp.display(), e))?;
+        let base_name = inp
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "archive".to_string());
+        let mut name = base_name.clone();
+        let mut n = 2u32;
+        while used_top.iter().any(|u| u == &name.to_lowercase()) {
+            name = match base_name.rfind('.') {
+                Some(dot) if dot > 0 => format!("{} ({}){}", &base_name[..dot], n, &base_name[dot..]),
+                _ => format!("{} ({})", base_name, n),
+            };
+            n += 1;
+        }
+        used_top.push(name.to_lowercase());
         if md.is_dir() {
-            let name = inp
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "archive".to_string());
             collect_dir(inp, &name, &mut out)?;
         } else if md.is_file() {
-            let name = inp
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "file".to_string());
             let data = fs::read(inp).map_err(|e| format!("cannot read {}: {}", inp.display(), e))?;
             out.push(Entry {
                 path: name,
@@ -126,8 +134,6 @@ pub fn collect_inputs(inputs: &[PathBuf]) -> Result<Vec<Entry>, String> {
         }
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    // deduplicate by path
-    out.dedup_by(|a, b| a.path == b.path);
     Ok(out)
 }
 

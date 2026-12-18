@@ -3,24 +3,35 @@
 use std::fs;
 use std::path::Path;
 
+use zeroize::Zeroize;
+
 use crate::archive::{decode_index, encode_index, sanitize_path, Entry};
-use crate::crc::{crc32, sha256};
+use crate::crc::{crc32, ct_eq, sha256};
 use crate::crypto::{
-    chunk_nonce, derive_kek, derive_subkey, open, random_bytes, random_vec, seal, wrap_nonce,
-    CIPHER_NONE, CIPHER_XCHACHA20POLY1305, KDF_ARGON2ID, KDF_NONE,
+    chunk_nonce, derive_kek, derive_subkey, open, random_bytes, seal, CIPHER_NONE,
+    CIPHER_XCHACHA20POLY1305, KDF_ARGON2ID, KDF_NONE,
 };
 use crate::deflate::inflate_limited;
 use crate::lzc;
 
 pub const MAGIC: [u8; 4] = *b"FUCK";
 pub const VERSION: u8 = 1;
-pub const HEADER_LEN: usize = 198; // 166 body + 32 sha
+const BODY_LEN: usize = 254;
+pub const HEADER_LEN: usize = BODY_LEN + 32; // 286
 
 pub const CODEC_STORE: u8 = 0;
 pub const CODEC_LZC: u8 = 1;
 pub const CODEC_DEFLATE: u8 = 2;
 
 const FLAG_ENCRYPTED: u8 = 1;
+
+// Sanity limits (anti-DoS on malicious headers)
+const MAX_KDF_M_KIB: u32 = 1_048_576; // 1 GiB
+const MAX_KDF_T: u32 = 64;
+const MAX_KDF_P: u32 = 16;
+const MIN_CHUNK: u64 = 4096;
+const MAX_CHUNK: u64 = 1 << 28;
+const MAX_RAW_ABS: u64 = 16 << 30; // 16 GiB absolute decompressed cap in v1
 
 pub fn codec_name(c: u8) -> &'static str {
     match c {
@@ -29,6 +40,18 @@ pub fn codec_name(c: u8) -> &'static str {
         CODEC_DEFLATE => "deflate",
         _ => "unknown",
     }
+}
+
+/// Decompression budget guard against tiny compressed data claiming huge output.
+pub fn check_decompress_budget(comp_len: u64, raw_len: u64) -> Result<(), String> {
+    let budget = comp_len.saturating_mul(256).saturating_add(256 << 20);
+    if raw_len > budget || raw_len > MAX_RAW_ABS {
+        return Err(format!(
+            "decompression budget exceeded: {} bytes requested from {} compressed bytes",
+            raw_len, comp_len
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,6 +126,7 @@ struct HeaderRaw {
     kdf_t: u32,
     kdf_p: u32,
     salt: [u8; 16],
+    wrap_nonce: [u8; 24],
     wrapped: [u8; 48],
     nonce_prefix: [u8; 8],
     archive_id: [u8; 16],
@@ -110,10 +134,12 @@ struct HeaderRaw {
     index_comp_len: u64,
     index_raw_len: u64,
     index_stored_len: u64,
+    index_comp_sha: [u8; 32],
     payload_codec: u8,
     payload_comp_len: u64,
     payload_raw_len: u64,
     payload_stored_len: u64,
+    payload_comp_sha: [u8; 32],
     chunk_size: u64,
 }
 
@@ -125,8 +151,8 @@ fn push_u64(v: &mut Vec<u8>, x: u64) {
 }
 
 impl HeaderRaw {
-    fn serialize(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(HEADER_LEN);
+    fn serialize_body(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(BODY_LEN);
         v.extend_from_slice(&MAGIC);
         v.push(VERSION);
         v.push(self.flags);
@@ -136,6 +162,7 @@ impl HeaderRaw {
         push_u32(&mut v, self.kdf_t);
         push_u32(&mut v, self.kdf_p);
         v.extend_from_slice(&self.salt);
+        v.extend_from_slice(&self.wrap_nonce);
         v.extend_from_slice(&self.wrapped);
         v.extend_from_slice(&self.nonce_prefix);
         v.extend_from_slice(&self.archive_id);
@@ -143,12 +170,19 @@ impl HeaderRaw {
         push_u64(&mut v, self.index_comp_len);
         push_u64(&mut v, self.index_raw_len);
         push_u64(&mut v, self.index_stored_len);
+        v.extend_from_slice(&self.index_comp_sha);
         v.push(self.payload_codec);
         push_u64(&mut v, self.payload_comp_len);
         push_u64(&mut v, self.payload_raw_len);
         push_u64(&mut v, self.payload_stored_len);
+        v.extend_from_slice(&self.payload_comp_sha);
         push_u64(&mut v, self.chunk_size);
-        debug_assert_eq!(v.len(), HEADER_LEN - 32);
+        debug_assert_eq!(v.len(), BODY_LEN);
+        v
+    }
+
+    fn serialize(&self) -> Vec<u8> {
+        let mut v = self.serialize_body();
         let digest = sha256(&v);
         v.extend_from_slice(&digest);
         debug_assert_eq!(v.len(), HEADER_LEN);
@@ -165,55 +199,68 @@ impl HeaderRaw {
         if data[4] != VERSION {
             return Err(format!("fuck: unsupported version {}", data[4]));
         }
-        let body = &data[..HEADER_LEN - 32];
+        let body = &data[..BODY_LEN];
         let digest = sha256(body);
-        if !crate::crc::ct_eq(&digest, &data[HEADER_LEN - 32..HEADER_LEN]) {
+        if !ct_eq(&digest, &data[BODY_LEN..HEADER_LEN]) {
             return Err("fuck: header checksum mismatch (corrupted file)".into());
         }
-        let mut p = 5usize;
-        let mut rd_u8 = |p: &mut usize| -> u8 {
-            let x = data[*p];
-            *p += 1;
-            x
-        };
-        let mut rd_u32 = |p: &mut usize| -> u32 {
-            let x = u32::from_le_bytes(data[*p..*p + 4].try_into().unwrap());
-            *p += 4;
-            x
-        };
-        let mut rd_u64 = |p: &mut usize| -> u64 {
-            let x = u64::from_le_bytes(data[*p..*p + 8].try_into().unwrap());
-            *p += 8;
-            x
-        };
-        let flags = rd_u8(&mut p);
-        let cipher = rd_u8(&mut p);
-        let kdf = rd_u8(&mut p);
-        let kdf_m = rd_u32(&mut p);
-        let kdf_t = rd_u32(&mut p);
-        let kdf_p = rd_u32(&mut p);
+        struct Cur<'a> {
+            d: &'a [u8],
+            p: usize,
+        }
+        impl<'a> Cur<'a> {
+            fn u8(&mut self) -> u8 {
+                let x = self.d[self.p];
+                self.p += 1;
+                x
+            }
+            fn u32(&mut self) -> u32 {
+                let x = u32::from_le_bytes(self.d[self.p..self.p + 4].try_into().unwrap());
+                self.p += 4;
+                x
+            }
+            fn u64(&mut self) -> u64 {
+                let x = u64::from_le_bytes(self.d[self.p..self.p + 8].try_into().unwrap());
+                self.p += 8;
+                x
+            }
+            fn take(&mut self, n: usize) -> &'a [u8] {
+                let s = &self.d[self.p..self.p + n];
+                self.p += n;
+                s
+            }
+        }
+        let mut c = Cur { d: body, p: 5 };
+        let flags = c.u8();
+        let cipher = c.u8();
+        let kdf = c.u8();
+        let kdf_m = c.u32();
+        let kdf_t = c.u32();
+        let kdf_p = c.u32();
         let mut salt = [0u8; 16];
-        salt.copy_from_slice(&data[p..p + 16]);
-        p += 16;
+        salt.copy_from_slice(c.take(16));
+        let mut wrap_nonce = [0u8; 24];
+        wrap_nonce.copy_from_slice(c.take(24));
         let mut wrapped = [0u8; 48];
-        wrapped.copy_from_slice(&data[p..p + 48]);
-        p += 48;
+        wrapped.copy_from_slice(c.take(48));
         let mut nonce_prefix = [0u8; 8];
-        nonce_prefix.copy_from_slice(&data[p..p + 8]);
-        p += 8;
+        nonce_prefix.copy_from_slice(c.take(8));
         let mut archive_id = [0u8; 16];
-        archive_id.copy_from_slice(&data[p..p + 16]);
-        p += 16;
-        let index_codec = rd_u8(&mut p);
-        let index_comp_len = rd_u64(&mut p);
-        let index_raw_len = rd_u64(&mut p);
-        let index_stored_len = rd_u64(&mut p);
-        let payload_codec = rd_u8(&mut p);
-        let payload_comp_len = rd_u64(&mut p);
-        let payload_raw_len = rd_u64(&mut p);
-        let payload_stored_len = rd_u64(&mut p);
-        let chunk_size = rd_u64(&mut p);
-        debug_assert_eq!(p, HEADER_LEN - 32);
+        archive_id.copy_from_slice(c.take(16));
+        let index_codec = c.u8();
+        let index_comp_len = c.u64();
+        let index_raw_len = c.u64();
+        let index_stored_len = c.u64();
+        let mut index_comp_sha = [0u8; 32];
+        index_comp_sha.copy_from_slice(c.take(32));
+        let payload_codec = c.u8();
+        let payload_comp_len = c.u64();
+        let payload_raw_len = c.u64();
+        let payload_stored_len = c.u64();
+        let mut payload_comp_sha = [0u8; 32];
+        payload_comp_sha.copy_from_slice(c.take(32));
+        let chunk_size = c.u64();
+        debug_assert_eq!(c.p, BODY_LEN);
         Ok(HeaderRaw {
             flags,
             cipher,
@@ -222,6 +269,7 @@ impl HeaderRaw {
             kdf_t,
             kdf_p,
             salt,
+            wrap_nonce,
             wrapped,
             nonce_prefix,
             archive_id,
@@ -229,42 +277,123 @@ impl HeaderRaw {
             index_comp_len,
             index_raw_len,
             index_stored_len,
+            index_comp_sha,
             payload_codec,
             payload_comp_len,
             payload_raw_len,
             payload_stored_len,
+            payload_comp_sha,
             chunk_size,
         })
     }
+
+    fn validate(&self) -> Result<(), String> {
+        let encrypted = self.flags & FLAG_ENCRYPTED != 0;
+        if self.flags & !FLAG_ENCRYPTED != 0 {
+            return Err("fuck: unknown header flags".into());
+        }
+        if encrypted {
+            if self.cipher != CIPHER_XCHACHA20POLY1305 || self.kdf != KDF_ARGON2ID {
+                return Err("fuck: unsupported cipher/kdf".into());
+            }
+            if self.kdf_m < 8 || self.kdf_m > MAX_KDF_M_KIB {
+                return Err(format!(
+                    "fuck: kdf memory parameter out of range ({})",
+                    self.kdf_m
+                ));
+            }
+            if self.kdf_t < 1 || self.kdf_t > MAX_KDF_T {
+                return Err(format!("fuck: kdf iterations out of range ({})", self.kdf_t));
+            }
+            if self.kdf_p < 1 || self.kdf_p > MAX_KDF_P {
+                return Err(format!("fuck: kdf parallelism out of range ({})", self.kdf_p));
+            }
+            let nchunks = chunk_count(self.payload_comp_len, self.chunk_size);
+            if self.index_stored_len != self.index_comp_len.saturating_add(16)
+                || self.payload_stored_len
+                    != self
+                        .payload_comp_len
+                        .saturating_add(16u64.saturating_mul(nchunks))
+            {
+                return Err("fuck: stored length fields inconsistent".into());
+            }
+        } else {
+            if self.cipher != CIPHER_NONE || self.kdf != KDF_NONE {
+                return Err("fuck: inconsistent cipher flags".into());
+            }
+            if self.index_stored_len != self.index_comp_len
+                || self.payload_stored_len != self.payload_comp_len
+            {
+                return Err("fuck: stored length fields inconsistent".into());
+            }
+        }
+        if self.chunk_size < MIN_CHUNK || self.chunk_size > MAX_CHUNK {
+            return Err("fuck: bad chunk size in header".into());
+        }
+        if self.index_codec > CODEC_DEFLATE || self.payload_codec > CODEC_DEFLATE {
+            return Err("fuck: unknown codec id in header".into());
+        }
+        if self.index_raw_len > MAX_RAW_ABS || self.payload_raw_len > MAX_RAW_ABS {
+            return Err("fuck: declared raw size too large".into());
+        }
+        Ok(())
+    }
 }
 
-fn compress_codec(codec: u8, data: &[u8]) -> Vec<u8> {
-    match codec {
-        CODEC_STORE => data.to_vec(),
-        CODEC_LZC => lzc::compress(data, 9),
-        CODEC_DEFLATE => crate::deflate::deflate_compress(data, 9),
-        _ => data.to_vec(),
+fn chunk_count(comp_len: u64, chunk_size: u64) -> u64 {
+    if comp_len == 0 {
+        0
+    } else if chunk_size == 0 {
+        u64::MAX
+    } else {
+        (comp_len - 1) / chunk_size + 1
     }
 }
 
 fn decompress_codec(codec: u8, comp: &[u8], raw_len: u64) -> Result<Vec<u8>, String> {
+    check_decompress_budget(comp.len() as u64, raw_len)?;
     match codec {
-        CODEC_STORE => Ok(comp.to_vec()),
+        CODEC_STORE => {
+            if comp.len() as u64 != raw_len {
+                return Err("fuck: store length mismatch".into());
+            }
+            Ok(comp.to_vec())
+        }
         CODEC_LZC => lzc::decompress(comp, raw_len),
         CODEC_DEFLATE => inflate_limited(comp, raw_len),
         _ => Err(format!("fuck: unknown codec {}", codec)),
     }
 }
 
+/// Quick compressibility probe: if a sample doesn't shrink at all, store the whole stream.
+fn looks_incompressible(stream: &[u8]) -> bool {
+    if stream.len() < 4096 {
+        return false;
+    }
+    let sample_len = stream.len().min(256 << 10);
+    let third = sample_len / 3;
+    let mut sample = Vec::with_capacity(sample_len);
+    sample.extend_from_slice(&stream[..third]);
+    let mid = stream.len() / 2;
+    sample.extend_from_slice(&stream[mid..(mid + third).min(stream.len())]);
+    sample.extend_from_slice(&stream[stream.len() - (sample_len - 2 * third)..]);
+    let c = lzc::compress(&sample, 1);
+    c.len() >= sample.len() * 995 / 1000
+}
+
 fn compress_solid(stream: &[u8], strategy: Strategy, level_override: Option<u32>) -> (u8, Vec<u8>) {
     match strategy {
         Strategy::Store => (CODEC_STORE, stream.to_vec()),
         Strategy::Fast | Strategy::Size => {
-            let level = level_override.unwrap_or(match strategy {
-                Strategy::Fast => 3,
-                _ => 9,
-            })
-            .clamp(1, 9);
+            if looks_incompressible(stream) {
+                return (CODEC_STORE, stream.to_vec());
+            }
+            let level = level_override
+                .unwrap_or(match strategy {
+                    Strategy::Fast => 3,
+                    _ => 9,
+                })
+                .clamp(1, 9);
             let c = lzc::compress(stream, level);
             if c.len() < stream.len() {
                 (CODEC_LZC, c)
@@ -275,18 +404,12 @@ fn compress_solid(stream: &[u8], strategy: Strategy, level_override: Option<u32>
     }
 }
 
-fn payload_aad(archive_id: &[u8; 16], chunk_idx: u64, total: u64) -> [u8; 32] {
-    let mut a = [0u8; 32];
-    a[..16].copy_from_slice(archive_id);
-    a[16..24].copy_from_slice(&chunk_idx.to_le_bytes());
-    a[24..32].copy_from_slice(&total.to_le_bytes());
-    a
-}
-
-fn index_aad(archive_id: &[u8; 16]) -> [u8; 19] {
-    let mut a = [0u8; 19];
-    a[..16].copy_from_slice(archive_id);
-    a[16..].copy_from_slice(b"IDX");
+fn make_aad(body_hash: &[u8; 32], kind: &[u8; 3], idx: u64, total: u64) -> Vec<u8> {
+    let mut a = Vec::with_capacity(51);
+    a.extend_from_slice(body_hash);
+    a.extend_from_slice(kind);
+    a.extend_from_slice(&idx.to_le_bytes());
+    a.extend_from_slice(&total.to_le_bytes());
     a
 }
 
@@ -305,7 +428,6 @@ pub fn write_fuck(
 ) -> Result<WriteResult, String> {
     let (payload_codec, payload_comp) = compress_solid(solid_stream, opts.strategy, opts.level);
     let index_raw = encode_index(entries);
-    // index: compress with lzc if smaller, else store
     let idx_lzc = lzc::compress(&index_raw, 9);
     let (index_codec, index_comp) = if idx_lzc.len() < index_raw.len() {
         (CODEC_LZC, idx_lzc)
@@ -314,13 +436,15 @@ pub fn write_fuck(
     };
 
     let encrypted = opts.password.is_some();
-    let chunk_size = opts.chunk_size.max(4096) as u64;
+    let chunk_size = (opts.chunk_size as u64).max(MIN_CHUNK).min(MAX_CHUNK);
+    let nchunks = chunk_count(payload_comp.len() as u64, chunk_size);
 
     let mut archive_id = [0u8; 16];
     random_bytes(&mut archive_id)?;
     let mut nonce_prefix = [0u8; 8];
     random_bytes(&mut nonce_prefix)?;
     let mut salt = [0u8; 16];
+    let mut wrap_nonce = [0u8; 24];
     let mut wrapped = [0u8; 48];
     let (kdf_m, kdf_t, kdf_p) = if encrypted {
         (65536u32, 3u32, 1u32)
@@ -328,64 +452,76 @@ pub fn write_fuck(
         (0, 0, 0)
     };
 
-    let index_blob: Vec<u8>;
-    let payload_blob: Vec<u8>;
-    let (cipher, kdf) = if let Some(ref pwd) = opts.password {
-        random_bytes(&mut salt)?;
-        let kek = derive_kek(pwd.as_bytes(), &salt, kdf_m, kdf_t, kdf_p)?;
-        let mut dek = [0u8; 32];
-        random_bytes(&mut dek)?;
-        let w = seal(&kek, &wrap_nonce(&salt), b"FUCK-DEK-v1", &dek)?;
-        wrapped.copy_from_slice(&w);
-        let idx_key = derive_subkey(&dek, b"FUCK-INDEX-v1");
-        let pay_key = derive_subkey(&dek, b"FUCK-PAYLOAD-v1");
-        let inonce = chunk_nonce(&nonce_prefix, u64::MAX);
-        index_blob = seal(&idx_key, &inonce, &index_aad(&archive_id), &index_comp)?;
-        // payload chunked
-        let total_chunks = if payload_comp.is_empty() {
-            0
-        } else {
-            (payload_comp.len() as u64 + chunk_size - 1) / chunk_size
-        };
-        let mut blob = Vec::with_capacity(payload_comp.len() + 16 * total_chunks as usize);
-        for (i, chunk) in payload_comp.chunks(chunk_size as usize).enumerate() {
-            let n = chunk_nonce(&nonce_prefix, i as u64);
-            let aad = payload_aad(&archive_id, i as u64, total_chunks);
-            let ct = seal(&pay_key, &n, &aad, chunk)?;
-            blob.extend_from_slice(&ct);
+    let mut dek = [0u8; 32];
+    if encrypted {
+        let pwd = opts.password.as_ref().unwrap();
+        if pwd.is_empty() {
+            return Err("empty password is not allowed".into());
         }
-        payload_blob = blob;
-        let _ = &mut dek;
-        (CIPHER_XCHACHA20POLY1305, KDF_ARGON2ID)
-    } else {
-        index_blob = index_comp.clone();
-        payload_blob = payload_comp.clone();
-        (CIPHER_NONE, KDF_NONE)
-    };
+        random_bytes(&mut salt)?;
+        random_bytes(&mut wrap_nonce)?;
+        random_bytes(&mut dek)?;
+        let mut kek = derive_kek(pwd.as_bytes(), &salt, kdf_m, kdf_t, kdf_p)?;
+        let w = seal(&kek, &wrap_nonce, b"FUCK-DEK-v1", &dek)?;
+        kek.zeroize();
+        wrapped.copy_from_slice(&w);
+    }
+
+    let index_stored_len = index_comp.len() as u64 + if encrypted { 16 } else { 0 };
+    let payload_stored_len =
+        payload_comp.len() as u64 + if encrypted { 16 * nchunks } else { 0 };
 
     let hdr = HeaderRaw {
         flags: if encrypted { FLAG_ENCRYPTED } else { 0 },
-        cipher,
-        kdf,
+        cipher: if encrypted {
+            CIPHER_XCHACHA20POLY1305
+        } else {
+            CIPHER_NONE
+        },
+        kdf: if encrypted { KDF_ARGON2ID } else { KDF_NONE },
         kdf_m,
         kdf_t,
         kdf_p,
         salt,
+        wrap_nonce,
         wrapped,
         nonce_prefix,
         archive_id,
         index_codec,
         index_comp_len: index_comp.len() as u64,
         index_raw_len: index_raw.len() as u64,
-        index_stored_len: index_blob.len() as u64,
+        index_stored_len,
+        index_comp_sha: sha256(&index_comp),
         payload_codec,
         payload_comp_len: payload_comp.len() as u64,
         payload_raw_len: solid_stream.len() as u64,
-        payload_stored_len: payload_blob.len() as u64,
+        payload_stored_len,
+        payload_comp_sha: sha256(&payload_comp),
         chunk_size,
     };
+    let body = hdr.serialize_body();
+    let body_hash = sha256(&body);
     let header = hdr.serialize();
-    debug_assert_eq!(header.len(), HEADER_LEN);
+
+    let index_blob: Vec<u8>;
+    let payload_blob: Vec<u8>;
+    if encrypted {
+        let idx_key = derive_subkey(&dek, b"FUCK-INDEX-v1");
+        let pay_key = derive_subkey(&dek, b"FUCK-PAYLOAD-v1");
+        let inonce = chunk_nonce(&nonce_prefix, u64::MAX);
+        index_blob = seal(&idx_key, &inonce, &make_aad(&body_hash, b"IDX", 0, 0), &index_comp)?;
+        let mut blob = Vec::with_capacity(payload_stored_len as usize);
+        for (i, chunk) in payload_comp.chunks(chunk_size as usize).enumerate() {
+            let n = chunk_nonce(&nonce_prefix, i as u64);
+            let aad = make_aad(&body_hash, b"PAY", i as u64, nchunks);
+            blob.extend_from_slice(&seal(&pay_key, &n, &aad, chunk)?);
+        }
+        payload_blob = blob;
+    } else {
+        index_blob = index_comp.clone();
+        payload_blob = payload_comp.clone();
+    }
+    dek.zeroize();
 
     let mut out = Vec::with_capacity(header.len() + index_blob.len() + payload_blob.len());
     out.extend_from_slice(&header);
@@ -397,20 +533,20 @@ pub fn write_fuck(
         info: FuckInfo {
             version: VERSION,
             encrypted,
-            cipher,
-            kdf,
-            kdf_m_kib: kdf_m,
-            kdf_t,
-            kdf_p,
-            index_codec,
-            index_comp_len: index_comp.len() as u64,
-            index_raw_len: index_raw.len() as u64,
-            payload_codec,
-            payload_comp_len: payload_comp.len() as u64,
-            payload_raw_len: solid_stream.len() as u64,
-            payload_stored_len: payload_blob.len() as u64,
-            chunk_size,
-            archive_id,
+            cipher: hdr.cipher,
+            kdf: hdr.kdf,
+            kdf_m_kib: hdr.kdf_m,
+            kdf_t: hdr.kdf_t,
+            kdf_p: hdr.kdf_p,
+            index_codec: hdr.index_codec,
+            index_comp_len: hdr.index_comp_len,
+            index_raw_len: hdr.index_raw_len,
+            payload_codec: hdr.payload_codec,
+            payload_comp_len: hdr.payload_comp_len,
+            payload_raw_len: hdr.payload_raw_len,
+            payload_stored_len: hdr.payload_stored_len,
+            chunk_size: hdr.chunk_size,
+            archive_id: hdr.archive_id,
         },
         payload_raw_len: solid_stream.len() as u64,
         payload_comp_len: payload_comp.len() as u64,
@@ -419,65 +555,57 @@ pub fn write_fuck(
 
 struct Parsed {
     hdr: HeaderRaw,
-    info: FuckInfo,
+    body_hash: [u8; 32],
     data: Vec<u8>,
     index_start: usize,
     payload_start: usize,
     key: Option<[u8; 32]>, // DEK when encrypted
 }
 
+impl Drop for Parsed {
+    fn drop(&mut self) {
+        if let Some(k) = &mut self.key {
+            k.zeroize();
+        }
+    }
+}
+
 fn parse_and_unlock(path: &Path, password: Option<&str>) -> Result<Parsed, String> {
     let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
     let hdr = HeaderRaw::parse(&data)?;
+    hdr.validate()?;
     let total = data.len() as u64;
-    if (HEADER_LEN as u64) + hdr.index_stored_len + hdr.payload_stored_len != total {
+    let expected = (HEADER_LEN as u64)
+        .checked_add(hdr.index_stored_len)
+        .and_then(|x| x.checked_add(hdr.payload_stored_len))
+        .ok_or_else(|| "fuck: header length overflow".to_string())?;
+    if expected != total {
         return Err("fuck: file length does not match header (truncated or corrupted)".into());
-    }
-    if hdr.chunk_size == 0 || hdr.chunk_size > (1u64 << 32) {
-        return Err("fuck: bad chunk size in header".into());
     }
     let encrypted = hdr.flags & FLAG_ENCRYPTED != 0;
     let mut key = None;
     if encrypted {
-        if hdr.cipher != CIPHER_XCHACHA20POLY1305 || hdr.kdf != KDF_ARGON2ID {
-            return Err("fuck: unsupported cipher/kdf".into());
-        }
-        let pwd = password.ok_or_else(|| "this archive is encrypted; password required (-p)".to_string())?;
-        let kek = derive_kek(pwd.as_bytes(), &hdr.salt, hdr.kdf_m, hdr.kdf_t, hdr.kdf_p)?;
-        let dek_vec = open(&kek, &wrap_nonce(&hdr.salt), b"FUCK-DEK-v1", &hdr.wrapped)
-            .map_err(|_| "wrong password or corrupted archive".to_string())?;
+        let pwd = password
+            .ok_or_else(|| "this archive is encrypted; password required (-p)".to_string())?;
+        let mut kek = derive_kek(pwd.as_bytes(), &hdr.salt, hdr.kdf_m, hdr.kdf_t, hdr.kdf_p)?;
+        let res = open(&kek, &hdr.wrap_nonce, b"FUCK-DEK-v1", &hdr.wrapped);
+        kek.zeroize();
+        let dek_vec = res.map_err(|_| "wrong password or corrupted archive".to_string())?;
         if dek_vec.len() != 32 {
             return Err("fuck: bad wrapped key".into());
         }
         let mut dek = [0u8; 32];
         dek.copy_from_slice(&dek_vec);
         key = Some(dek);
-    } else if hdr.cipher != CIPHER_NONE {
-        return Err("fuck: inconsistent cipher flags".into());
+    } else if password.is_some() {
+        return Err("archive is not encrypted (remove -p)".into());
     }
+    let body_hash = sha256(&data[..BODY_LEN]);
     let index_start = HEADER_LEN;
     let payload_start = index_start + hdr.index_stored_len as usize;
-    let info = FuckInfo {
-        version: VERSION,
-        encrypted,
-        cipher: hdr.cipher,
-        kdf: hdr.kdf,
-        kdf_m_kib: hdr.kdf_m,
-        kdf_t: hdr.kdf_t,
-        kdf_p: hdr.kdf_p,
-        index_codec: hdr.index_codec,
-        index_comp_len: hdr.index_comp_len,
-        index_raw_len: hdr.index_raw_len,
-        payload_codec: hdr.payload_codec,
-        payload_comp_len: hdr.payload_comp_len,
-        payload_raw_len: hdr.payload_raw_len,
-        payload_stored_len: hdr.payload_stored_len,
-        chunk_size: hdr.chunk_size,
-        archive_id: hdr.archive_id,
-    };
     Ok(Parsed {
         hdr,
-        info,
+        body_hash,
         data,
         index_start,
         payload_start,
@@ -487,16 +615,19 @@ fn parse_and_unlock(path: &Path, password: Option<&str>) -> Result<Parsed, Strin
 
 impl Parsed {
     fn decode_index_blob(&self) -> Result<Vec<u8>, String> {
-        let blob = &self.data[self.index_start..self.index_start + self.hdr.index_stored_len as usize];
+        let blob =
+            &self.data[self.index_start..self.index_start + self.hdr.index_stored_len as usize];
         let comp: Vec<u8> = if let Some(dek) = &self.key {
             let idx_key = derive_subkey(dek, b"FUCK-INDEX-v1");
             let nonce = chunk_nonce(&self.hdr.nonce_prefix, u64::MAX);
-            open(&idx_key, &nonce, &index_aad(&self.hdr.archive_id), blob)?
+            open(&idx_key, &nonce, &make_aad(&self.body_hash, b"IDX", 0, 0), blob)?
         } else {
             blob.to_vec()
         };
-        if comp.len() as u64 != self.hdr.index_comp_len {
-            return Err("fuck: index compressed length mismatch".into());
+        if comp.len() as u64 != self.hdr.index_comp_len
+            || !ct_eq(&sha256(&comp), &self.hdr.index_comp_sha)
+        {
+            return Err("fuck: index integrity check failed".into());
         }
         let raw = decompress_codec(self.hdr.index_codec, &comp, self.hdr.index_raw_len)?;
         if raw.len() as u64 != self.hdr.index_raw_len {
@@ -511,37 +642,37 @@ impl Parsed {
             let pay_key = derive_subkey(dek, b"FUCK-PAYLOAD-v1");
             let chunk_size = self.hdr.chunk_size as usize;
             let comp_len = self.hdr.payload_comp_len as usize;
-            if comp_len == 0 {
-                if !blob.is_empty() {
-                    return Err("fuck: unexpected payload bytes".into());
+            let total_chunks = chunk_count(comp_len as u64, self.hdr.chunk_size) as usize;
+            check_decompress_budget(comp_len as u64, self.hdr.payload_raw_len)?;
+            let mut out = Vec::with_capacity(comp_len.min(256 << 20));
+            let mut pos = 0usize;
+            for i in 0..total_chunks {
+                let plain_len = chunk_size.min(comp_len - i * chunk_size);
+                let ct_len = plain_len + 16;
+                if pos
+                    .checked_add(ct_len)
+                    .map(|e| e > blob.len())
+                    .unwrap_or(true)
+                {
+                    return Err("fuck: payload truncated".into());
                 }
-                Vec::new()
-            } else {
-                let total_chunks = (comp_len + chunk_size - 1) / chunk_size;
-                let mut out = Vec::with_capacity(comp_len);
-                let mut pos = 0usize;
-                for i in 0..total_chunks {
-                    let plain_len = chunk_size.min(comp_len - i * chunk_size);
-                    let ct_len = plain_len + 16;
-                    if pos + ct_len > blob.len() {
-                        return Err("fuck: payload truncated".into());
-                    }
-                    let nonce = chunk_nonce(&self.hdr.nonce_prefix, i as u64);
-                    let aad = payload_aad(&self.hdr.archive_id, i as u64, total_chunks as u64);
-                    let pt = open(&pay_key, &nonce, &aad, &blob[pos..pos + ct_len])?;
-                    out.extend_from_slice(&pt);
-                    pos += ct_len;
-                }
-                if pos != blob.len() {
-                    return Err("fuck: trailing payload bytes".into());
-                }
-                out
+                let nonce = chunk_nonce(&self.hdr.nonce_prefix, i as u64);
+                let aad = make_aad(&self.body_hash, b"PAY", i as u64, total_chunks as u64);
+                let pt = open(&pay_key, &nonce, &aad, &blob[pos..pos + ct_len])?;
+                out.extend_from_slice(&pt);
+                pos += ct_len;
             }
+            if pos != blob.len() {
+                return Err("fuck: trailing payload bytes".into());
+            }
+            out
         } else {
             blob.to_vec()
         };
-        if comp.len() as u64 != self.hdr.payload_comp_len {
-            return Err("fuck: payload compressed length mismatch".into());
+        if comp.len() as u64 != self.hdr.payload_comp_len
+            || !ct_eq(&sha256(&comp), &self.hdr.payload_comp_sha)
+        {
+            return Err("fuck: payload integrity check failed".into());
         }
         let raw = decompress_codec(self.hdr.payload_codec, &comp, self.hdr.payload_raw_len)?;
         if raw.len() as u64 != self.hdr.payload_raw_len {
@@ -551,12 +682,17 @@ impl Parsed {
     }
 }
 
-/// Read archive info without decrypting (works for unencrypted; for encrypted returns header info only).
+/// Read archive info without decrypting.
 pub fn fuck_info(path: &Path) -> Result<FuckInfo, String> {
     let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
     let hdr = HeaderRaw::parse(&data)?;
+    hdr.validate()?;
     let total = data.len() as u64;
-    if (HEADER_LEN as u64) + hdr.index_stored_len + hdr.payload_stored_len != total {
+    let expected = (HEADER_LEN as u64)
+        .checked_add(hdr.index_stored_len)
+        .and_then(|x| x.checked_add(hdr.payload_stored_len))
+        .ok_or_else(|| "fuck: header length overflow".to_string())?;
+    if expected != total {
         return Err("fuck: file length does not match header".into());
     }
     Ok(FuckInfo {
@@ -586,6 +722,20 @@ pub fn list_fuck(path: &Path, password: Option<&str>) -> Result<Vec<Entry>, Stri
     decode_index(&raw)
 }
 
+fn check_path_collision(
+    seen: &mut std::collections::HashSet<String>,
+    path: &Path,
+) -> Result<(), String> {
+    let key = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    if !seen.insert(key.clone()) {
+        return Err(format!(
+            "refusing to write '{}': case-insensitive name collision with another archive entry",
+            key
+        ));
+    }
+    Ok(())
+}
+
 /// Extract all entries into outdir. Verifies size/crc32/sha256 for every file.
 pub fn extract_fuck(path: &Path, outdir: &Path, password: Option<&str>) -> Result<usize, String> {
     let p = parse_and_unlock(path, password)?;
@@ -593,12 +743,15 @@ pub fn extract_fuck(path: &Path, outdir: &Path, password: Option<&str>) -> Resul
     let entries = decode_index(&idx_raw)?;
     let solid = p.decode_solid()?;
     fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
+    let mut seen = std::collections::HashSet::new();
     let mut files = 0usize;
     for e in &entries {
         let rel = sanitize_path(&e.path)?;
+        check_path_collision(&mut seen, &rel)?;
         let dest = outdir.join(&rel);
         if e.is_dir {
-            fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
+            fs::create_dir_all(&dest)
+                .map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
             continue;
         }
         let start = e.stream_offset as usize;
@@ -616,7 +769,8 @@ pub fn extract_fuck(path: &Path, outdir: &Path, password: Option<&str>) -> Resul
             return Err(format!("fuck: sha256 mismatch for {}", e.path));
         }
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
         }
         fs::write(&dest, data).map_err(|e| format!("cannot write {}: {}", dest.display(), e))?;
         files += 1;
@@ -689,6 +843,7 @@ mod tests {
             kdf_t: 0,
             kdf_p: 0,
             salt: [0; 16],
+            wrap_nonce: [0; 24],
             wrapped: [0; 48],
             nonce_prefix: [0; 8],
             archive_id: [0; 16],
@@ -696,10 +851,12 @@ mod tests {
             index_comp_len: 0,
             index_raw_len: 0,
             index_stored_len: 0,
+            index_comp_sha: [0; 32],
             payload_codec: 0,
             payload_comp_len: 0,
             payload_raw_len: 0,
             payload_stored_len: 0,
+            payload_comp_sha: [0; 32],
             chunk_size: 1 << 20,
         };
         let v = h.serialize();
@@ -731,7 +888,7 @@ mod tests {
         let b = fs::read(ex.join("dir").join("b.bin")).unwrap();
         assert_eq!(b, entries[2].data);
         if password.is_none() {
-            assert!(extract_fuck(&out, &dir.join("out2"), Some("wrong")).is_ok() || true);
+            assert!(extract_fuck(&out, &dir.join("out2"), Some("wrong")).is_err());
         } else {
             assert!(extract_fuck(&out, &dir.join("bad"), Some("wrong")).is_err());
             assert!(list_fuck(&out, None).is_err());
@@ -753,25 +910,46 @@ mod tests {
 
     #[test]
     fn tamper_detection() {
-        let dir = tmpdir("tamper");
-        let mut entries = sample_entries();
-        let stream = crate::archive::build_solid_stream(&mut entries);
-        let out = dir.join("t.fuck");
-        let opts = FuckOptions {
-            password: Some("pw".into()),
-            strategy: Strategy::Size,
-            level: None,
-            chunk_size: 4096,
-        };
-        write_fuck(&out, &mut entries, &opts, &stream).unwrap();
-        let orig = fs::read(&out).unwrap();
-        for &idx in &[0usize, 10, HEADER_LEN, orig.len() - 1, orig.len() / 2] {
-            let mut m = orig.clone();
-            m[idx] ^= 0x01;
-            let p = dir.join("m.fuck");
-            fs::write(&p, &m).unwrap();
-            assert!(extract_fuck(&p, &dir.join("o"), Some("pw")).is_err(), "tamper at {} not detected", idx);
+        for &pw in &[None, Some("pw")] {
+            let dir = tmpdir(if pw.is_some() {
+                "tamper_enc"
+            } else {
+                "tamper_plain"
+            });
+            let mut entries = sample_entries();
+            let stream = crate::archive::build_solid_stream(&mut entries);
+            let out = dir.join("t.fuck");
+            let opts = FuckOptions {
+                password: pw.map(|s| s.to_string()),
+                strategy: Strategy::Size,
+                level: None,
+                chunk_size: 4096,
+            };
+            write_fuck(&out, &mut entries, &opts, &stream).unwrap();
+            let orig = fs::read(&out).unwrap();
+            for &idx in &[
+                0usize,
+                10,
+                20,
+                100,
+                BODY_LEN,
+                HEADER_LEN,
+                HEADER_LEN + 5,
+                orig.len() - 1,
+                orig.len() / 2,
+            ] {
+                let mut m = orig.clone();
+                m[idx] ^= 0x01;
+                let p = dir.join("m.fuck");
+                fs::write(&p, &m).unwrap();
+                assert!(
+                    extract_fuck(&p, &dir.join("o"), pw).is_err(),
+                    "tamper at {} not detected (pw={:?})",
+                    idx,
+                    pw
+                );
+            }
+            let _ = fs::remove_dir_all(&dir);
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -53,11 +53,13 @@ pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let trailer = &data[data.len() - 8..];
     let crc = u32::from_le_bytes(trailer[0..4].try_into().unwrap());
     let isize_ = u32::from_le_bytes(trailer[4..8].try_into().unwrap());
-    let out = inflate_limited(&data[p..data.len() - 8], 8 << 30)?;
+    let comp = &data[p..data.len() - 8];
+    crate::format::check_decompress_budget(comp.len() as u64, isize_ as u64)?;
+    let out = inflate_limited(comp, isize_ as u64)?;
     if crc32(&out) != crc {
         return Err("gzip: crc mismatch".into());
     }
-    if out.len() as u32 != isize_ {
+    if out.len() as u64 != isize_ as u64 {
         return Err("gzip: size mismatch".into());
     }
     Ok(out)

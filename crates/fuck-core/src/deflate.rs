@@ -90,16 +90,14 @@ fn build_codes(lengths: &[u8]) -> Vec<u32> {
     codes
 }
 
-/// Build length-limited huffman code lengths (package-free zlib-style overflow fix).
+/// Length-limited huffman code lengths via package-merge (optimal, complete code).
 fn build_lengths(freqs: &[u32], max_bits: usize, min_symbols: usize) -> Vec<u8> {
     let n = freqs.len();
-    let mut f: Vec<u32> = freqs.to_vec();
-    // count used
-    let mut used: Vec<usize> = (0..n).filter(|&i| f[i] > 0).collect();
+    let mut lens = vec![0u8; n];
+    let mut used: Vec<usize> = (0..n).filter(|&i| freqs[i] > 0).collect();
     if used.len() < min_symbols {
         for i in 0..n {
-            if f[i] == 0 {
-                f[i] = 1;
+            if freqs[i] == 0 && !used.contains(&i) {
                 used.push(i);
                 if used.len() >= min_symbols {
                     break;
@@ -107,7 +105,6 @@ fn build_lengths(freqs: &[u32], max_bits: usize, min_symbols: usize) -> Vec<u8> 
             }
         }
     }
-    let mut lens = vec![0u8; n];
     if used.is_empty() {
         return lens;
     }
@@ -115,86 +112,48 @@ fn build_lengths(freqs: &[u32], max_bits: usize, min_symbols: usize) -> Vec<u8> 
         lens[used[0]] = 1;
         return lens;
     }
-    // Build tree with simple O(n^2) selection.
-    let mut parent = vec![usize::MAX; 2 * n];
-    let mut nfreq = vec![0u64; 2 * n];
-    let mut active: Vec<usize> = Vec::new();
-    for &i in &used {
-        nfreq[i] = f[i] as u64;
-        active.push(i);
-    }
-    let mut next = n;
-    while active.len() > 1 {
-        // find two smallest
-        let mut a = 0usize;
-        for k in 1..active.len() {
-            if nfreq[active[k]] < nfreq[active[a]] || (nfreq[active[k]] == nfreq[active[a]] && active[k] < active[a]) {
-                a = k;
+    // leaves sorted by weight ascending
+    let mut sorted: Vec<(u64, usize)> = used.iter().map(|&s| (freqs[s] as u64, s)).collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let leaves: Vec<(u64, Vec<u16>)> = sorted
+        .iter()
+        .map(|&(w, s)| (w, vec![s as u16]))
+        .collect();
+    let mut coins: Vec<(u64, Vec<u16>)> = leaves.clone();
+    for _ in 0..max_bits.saturating_sub(1) {
+        let mut packages: Vec<(u64, Vec<u16>)> = Vec::with_capacity(coins.len() / 2);
+        let mut j = 0usize;
+        while j + 1 < coins.len() {
+            let mut syms = coins[j].1.clone();
+            syms.extend_from_slice(&coins[j + 1].1);
+            packages.push((coins[j].0 + coins[j + 1].0, syms));
+            j += 2;
+        }
+        // merge leaves (sorted) and packages (already sorted since coins sorted) by weight
+        let mut merged: Vec<(u64, Vec<u16>)> = Vec::with_capacity(leaves.len() + packages.len());
+        let (mut a, mut b) = (0usize, 0usize);
+        while a < leaves.len() || b < packages.len() {
+            let take_leaf = if a >= leaves.len() {
+                false
+            } else if b >= packages.len() {
+                true
+            } else {
+                leaves[a].0 <= packages[b].0
+            };
+            if take_leaf {
+                merged.push(leaves[a].clone());
+                a += 1;
+            } else {
+                merged.push(packages[b].clone());
+                b += 1;
             }
         }
-        let na = active.swap_remove(a);
-        let mut b = 0usize;
-        for k in 1..active.len() {
-            if nfreq[active[k]] < nfreq[active[b]] || (nfreq[active[k]] == nfreq[active[b]] && active[k] < active[b]) {
-                b = k;
-            }
-        }
-        let nb = active.swap_remove(b);
-        let node = next;
-        next += 1;
-        let _ = node;
-        let node = {
-            // reuse index = next-1 tracked above
-            next - 1
-        };
-        nfreq[node] = nfreq[na] + nfreq[nb];
-        parent[na] = node;
-        parent[nb] = node;
-        active.push(node);
+        coins = merged;
     }
-
-    // Compute raw depths and clamp
-    let mut bl_count = [0i32; 64];
-    let mut overflow = 0i32;
-    let mut raw_len = vec![0usize; n];
-    for &s in &used {
-        let mut d = 0usize;
-        let mut cur = s;
-        while parent[cur] != usize::MAX {
-            d += 1;
-            cur = parent[cur];
-        }
-        raw_len[s] = d;
-        let mut dd = d;
-        if dd > max_bits {
-            dd = max_bits;
-            overflow += 1;
-        }
-        bl_count[dd] += 1;
-    }
-    while overflow > 0 {
-        let mut bits = max_bits - 1;
-        while bits > 0 && bl_count[bits] == 0 {
-            bits -= 1;
-        }
-        if bits == 0 {
-            break;
-        }
-        bl_count[bits] -= 1;
-        bl_count[bits + 1] += 2;
-        bl_count[max_bits] -= 1;
-        overflow -= 2;
-    }
-    // Assign lengths: lowest freq gets longest code.
-    used.sort_by(|&x, &y| f[x].cmp(&f[y]).then(x.cmp(&y)));
-    let mut k = 0usize;
-    for bits in (1..=max_bits).rev() {
-        let c = bl_count[bits];
-        for _ in 0..c {
-            if k < used.len() {
-                lens[used[k]] = bits as u8;
-                k += 1;
-            }
+    let take = 2 * used.len() - 2;
+    for item in coins.iter().take(take) {
+        for &sym in &item.1 {
+            lens[sym as usize] += 1;
         }
     }
     lens
@@ -845,6 +804,35 @@ mod tests {
     }
 
     #[test]
+    fn large_mixed_text() {
+        let mut data = Vec::new();
+        let mut x = 0x12345678u32;
+        for i in 0..40000u32 {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            let line = format!("fn item_{} () {{ let value_{} = {}; // comment {} \n", i, x % 977, (x >> 8) % 100000, i % 13);
+            data.extend_from_slice(line.as_bytes());
+        }
+        for lvl in [1u32, 6, 9] {
+            let c = deflate_compress(&data, lvl);
+            let d = inflate(&c).expect("inflate failed");
+            assert!(d == data, "large roundtrip mismatch at level {}", lvl);
+        }
+    }
+
+    #[test]
+    fn kraft_valid() {
+        // pseudo-random weights with a wide range, force length limiting
+        let mut x = 12345u64;
+        let freqs: Vec<u32> = (0..286)
+            .map(|i| { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((x >> 33) as u32) >> (i % 20) })
+            .collect();
+        let lens = build_lengths(&freqs, 15, 2);
+        let kraft: f64 = lens.iter().filter(|&&l| l > 0).map(|&l| 2f64.powi(-(l as i32))).sum();
+        assert!((kraft - 1.0).abs() < 1e-9, "kraft = {}", kraft);
+        assert!(lens.iter().all(|&l| l <= 15));
+    }
+
+    #[test]
     fn random_data() {
         let mut x = 0xDEAD_BEEFu32;
         let data: Vec<u8> = (0..70000)
@@ -858,3 +846,4 @@ mod tests {
         roundtrip(&data);
     }
 }
+

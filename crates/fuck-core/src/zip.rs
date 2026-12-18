@@ -6,16 +6,61 @@ use std::path::Path;
 use crate::archive::{sanitize_path, Entry};
 use crate::crc::crc32;
 use crate::deflate::{deflate_compress, inflate_limited};
+use crate::format::check_decompress_budget;
 
 fn dos_datetime(unix: u64) -> (u16, u16) {
-    // returns (time, date)
-    let secs = unix as i64;
+    // returns (time, date) in local time (Windows) or UTC (otherwise)
+    let secs = unix as i64 + local_offset_secs();
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     let (y, m, d) = civil_from_days(days);
-    let time = (((rem / 3600) as u16) << 11) | ((((rem % 3600) / 60) as u16) << 5) | ((rem % 60) as u16 / 2);
+    let time = (((rem / 3600) as u16) << 11)
+        | ((((rem % 3600) / 60) as u16) << 5)
+        | ((rem % 60) as u16 / 2);
     let date = ((((y - 1980).max(0)) as u16) << 9) | ((m as u16) << 5) | (d as u16);
     (time, date)
+}
+
+#[cfg(windows)]
+fn local_offset_secs() -> i64 {
+    // Use GetTimeZoneInformation: bias in minutes = Bias + (StandardBias or DaylightBias)
+    // UTC = local + bias  =>  local = UTC - bias
+    #[repr(C)]
+    struct SystemTime {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+    #[repr(C)]
+    struct TimeZoneInfo {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: SystemTime,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: SystemTime,
+        daylight_bias: i32,
+    }
+    extern "system" {
+        fn GetTimeZoneInformation(tz: *mut TimeZoneInfo) -> u32;
+    }
+    let mut tz: TimeZoneInfo = unsafe { std::mem::zeroed() };
+    let r = unsafe { GetTimeZoneInformation(&mut tz) };
+    let bias = match r {
+        2 => tz.bias + tz.daylight_bias, // TIME_ZONE_ID_DAYLIGHT
+        _ => tz.bias + tz.standard_bias,
+    };
+    -(bias as i64) * 60
+}
+
+#[cfg(not(windows))]
+fn local_offset_secs() -> i64 {
+    0
 }
 
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
@@ -57,7 +102,10 @@ pub fn create_zip(out_path: &Path, entries: &[Entry], level: u32) -> Result<(), 
         };
         let crc = if e.is_dir { 0 } else { e.crc32 };
         let local_off = out.len() as u64;
-        if local_off > 0xFFFF_FFFE || comp.len() as u64 > 0xFFFF_FFFE || e.data.len() as u64 > 0xFFFF_FFFE {
+        if local_off > 0xFFFF_FFFE
+            || comp.len() as u64 > 0xFFFF_FFFE
+            || e.data.len() as u64 > 0xFFFF_FFFE
+        {
             return Err("zip: file too large for v1 zip writer (no zip64)".into());
         }
         // local header
@@ -138,6 +186,36 @@ fn rd_u32(d: &[u8], p: usize) -> Result<u32, String> {
     }
     Ok(u32::from_le_bytes(d[p..p + 4].try_into().unwrap()))
 }
+fn rd_u64(d: &[u8], p: usize) -> Result<u64, String> {
+    if p + 8 > d.len() {
+        return Err("zip: truncated".into());
+    }
+    Ok(u64::from_le_bytes(d[p..p + 8].try_into().unwrap()))
+}
+
+/// Look for an Info-ZIP Unicode Path extra field (0x7075) and return its valid name.
+fn unicode_path_extra(extra: &[u8], raw_name: &[u8]) -> Option<String> {
+    let mut p = 0usize;
+    while p + 4 <= extra.len() {
+        let id = u16::from_le_bytes([extra[p], extra[p + 1]]);
+        let len = u16::from_le_bytes([extra[p + 2], extra[p + 3]]) as usize;
+        p += 4;
+        if p + len > extra.len() {
+            break;
+        }
+        if id == 0x7075 && len >= 5 && extra[p] == 1 {
+            let crc = u32::from_le_bytes(extra[p + 1..p + 5].try_into().unwrap());
+            if crc == crc32(raw_name) {
+                let name = String::from_utf8_lossy(&extra[p + 5..p + len]).to_string();
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+        }
+        p += len;
+    }
+    None
+}
 
 fn parse_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
     if data.len() < 22 {
@@ -158,22 +236,24 @@ fn parse_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
         i -= 1;
     }
     let e = eocd.ok_or_else(|| "zip: end of central directory not found".to_string())?;
+    let disk_no = rd_u16(data, e + 4)?;
+    let cd_disk = rd_u16(data, e + 6)?;
     let total = rd_u16(data, e + 10)? as usize;
     let cd_size = rd_u32(data, e + 12)? as usize;
     let cd_off = rd_u32(data, e + 16)? as usize;
-    if rd_u16(data, e + 4)? != 0 || rd_u16(data, e + 6)? != 0 {
+    if disk_no != 0 || cd_disk != 0 {
         return Err("zip: multi-disk archives not supported".into());
     }
     if total == 0xFFFF || cd_off == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
         return Err("zip: zip64 archives not supported in v1".into());
     }
-    if cd_off + cd_size > data.len() {
+    if cd_off.checked_add(cd_size).map(|x| x > data.len()).unwrap_or(true) {
         return Err("zip: central directory out of range".into());
     }
-    let mut items = Vec::with_capacity(total);
+    let mut items = Vec::with_capacity(total.min(4096));
     let mut p = cd_off;
     for _ in 0..total {
-        if rd_u32(data, p)? != 0x02014b50 {
+        if p + 46 > data.len() || rd_u32(data, p)? != 0x02014b50 {
             return Err("zip: bad central directory signature".into());
         }
         let flags = rd_u16(data, p + 8)?;
@@ -185,18 +265,23 @@ fn parse_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
         let extra_len = rd_u16(data, p + 30)? as usize;
         let comment_len = rd_u16(data, p + 32)? as usize;
         let local_offset = rd_u32(data, p + 42)? as u64;
-        if p + 46 + name_len > data.len() {
+        let name_start = p + 46;
+        let name_end = name_start + name_len;
+        let extra_end = name_end + extra_len;
+        if extra_end > data.len() {
             return Err("zip: truncated name".into());
         }
-        let name_bytes = &data[p + 46..p + 46 + name_len];
-        let name = String::from_utf8_lossy(name_bytes).to_string();
-        // skip zip64 extra field content check: reject if sizes are sentinel
+        let name_bytes = &data[name_start..name_end];
+        let mut name = String::from_utf8_lossy(name_bytes).to_string();
+        if let Some(u) = unicode_path_extra(&data[name_end..extra_end], name_bytes) {
+            name = u;
+        }
         if comp_size == 0xFFFF_FFFF || size == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
             return Err("zip: zip64 entries not supported in v1".into());
         }
         items.push(ZipItem {
-            name: name.clone(),
             is_dir: name.ends_with('/'),
+            name,
             method,
             crc,
             comp_size,
@@ -204,7 +289,7 @@ fn parse_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
             local_offset,
             flags,
         });
-        p += 46 + name_len + extra_len + comment_len;
+        p = extra_end + comment_len;
     }
     Ok(items)
 }
@@ -228,7 +313,10 @@ fn zip_open(path: &Path) -> Result<ZipData, String> {
 impl ZipData {
     fn entry_bytes(&self, it: &ZipItem) -> Result<Vec<u8>, String> {
         if it.flags & 1 != 0 {
-            return Err(format!("zip: entry {} is encrypted (unsupported in v1)", it.name));
+            return Err(format!(
+                "zip: entry {} is encrypted (unsupported in v1)",
+                it.name
+            ));
         }
         let off = it.local_offset as usize;
         if off + 30 > self.data.len() || rd_u32(&self.data, off)? != 0x04034b50 {
@@ -245,9 +333,22 @@ impl ZipData {
         }
         let raw = &self.data[start..end];
         let out = match it.method {
-            0 => raw.to_vec(),
-            8 => inflate_limited(raw, it.size.max(1 << 30))?,
-            m => return Err(format!("zip: unsupported compression method {} for {}", m, it.name)),
+            0 => {
+                if raw.len() as u64 != it.size {
+                    return Err(format!("zip: stored size mismatch for {}", it.name));
+                }
+                raw.to_vec()
+            }
+            8 => {
+                check_decompress_budget(raw.len() as u64, it.size)?;
+                inflate_limited(raw, it.size)?
+            }
+            m => {
+                return Err(format!(
+                    "zip: unsupported compression method {} for {}",
+                    m, it.name
+                ))
+            }
         };
         if out.len() as u64 != it.size {
             return Err(format!("zip: size mismatch for {}", it.name));
@@ -262,17 +363,27 @@ impl ZipData {
 pub fn zip_extract(path: &Path, outdir: &Path) -> Result<usize, String> {
     let z = zip_open(path)?;
     fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
+    let mut seen = std::collections::HashSet::new();
     let mut files = 0usize;
     for it in &z.items {
         let rel = sanitize_path(&it.name)?;
+        let key = rel.to_string_lossy().replace('/', "\\").to_lowercase();
+        if !seen.insert(key.clone()) {
+            return Err(format!(
+                "refusing to write '{}': case-insensitive name collision with another archive entry",
+                key
+            ));
+        }
         let dest = outdir.join(&rel);
         if it.is_dir {
-            fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
+            fs::create_dir_all(&dest)
+                .map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
             continue;
         }
         let bytes = z.entry_bytes(it)?;
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
         }
         fs::write(&dest, &bytes).map_err(|e| format!("cannot write {}: {}", dest.display(), e))?;
         files += 1;

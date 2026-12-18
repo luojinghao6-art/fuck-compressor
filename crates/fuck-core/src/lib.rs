@@ -145,7 +145,7 @@ pub fn compress(
             encrypted = res.info.encrypted;
         }
         Format::Zip => {
-            zip::create_zip(out, &entries, level.unwrap_or(6))?;
+            zip::create_zip(out, &entries, level.unwrap_or(9))?;
         }
         Format::Tar => {
             let bytes = tar::tar_create_bytes(&entries)?;
@@ -153,7 +153,7 @@ pub fn compress(
         }
         Format::TarGz => {
             let bytes = tar::tar_create_bytes(&entries)?;
-            let gz = gzip::gzip_compress(&bytes, level.unwrap_or(6), 0);
+            let gz = gzip::gzip_compress(&bytes, level.unwrap_or(9), 0);
             fs::write(out, &gz).map_err(|e| format!("cannot write {}: {}", out.display(), e))?;
         }
     }
@@ -180,6 +180,9 @@ pub struct ExtractSummary {
 pub fn extract(archive_path: &Path, outdir: &Path, password: Option<&str>) -> Result<ExtractSummary, String> {
     let head = read_head(archive_path, 512)?;
     let fmt = detect_format(&head)?;
+    if password.is_some() && fmt != Format::Fuck {
+        return Err(format!("密码只支持 .fuck 格式（{} 格式不支持加密）", fmt.label()));
+    }
     let files = match fmt {
         Format::Fuck => format::extract_fuck(archive_path, outdir, password)?,
         Format::Zip => zip::zip_extract(archive_path, outdir)?,
@@ -209,6 +212,9 @@ pub struct ListItem {
 pub fn list(archive_path: &Path, password: Option<&str>) -> Result<(Format, Vec<ListItem>), String> {
     let head = read_head(archive_path, 512)?;
     let fmt = detect_format(&head)?;
+    if password.is_some() && fmt != Format::Fuck {
+        return Err(format!("密码只支持 .fuck 格式（{} 格式不支持加密）", fmt.label()));
+    }
     let items = match fmt {
         Format::Fuck => format::list_fuck(archive_path, password)?
             .into_iter()

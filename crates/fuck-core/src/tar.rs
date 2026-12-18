@@ -1,4 +1,4 @@
-//! tar (ustar) reader/writer + tar.gz helpers.
+//! tar (ustar / PAX path / GNU longname) reader + ustar writer + extraction.
 
 use crate::archive::{sanitize_path, Entry};
 
@@ -21,10 +21,11 @@ fn parse_octal(field: &[u8]) -> Result<u64, String> {
         .take_while(|&&b| b != 0 && b != b' ')
         .map(|&b| b as char)
         .collect();
+    let s = s.trim();
     if s.is_empty() {
         return Ok(0);
     }
-    u64::from_str_radix(s.trim(), 8).map_err(|_| format!("tar: bad octal field {:?}", s))
+    u64::from_str_radix(s, 8).map_err(|_| format!("tar: bad octal field {:?}", s))
 }
 
 fn build_header(name: &str, size: u64, mtime: u64, is_dir: bool) -> Result<[u8; 512], String> {
@@ -38,17 +39,22 @@ fn build_header(name: &str, size: u64, mtime: u64, is_dir: bool) -> Result<[u8; 
     if nb.len() <= 100 {
         h[..nb.len()].copy_from_slice(nb);
     } else {
-        // split into prefix/name
+        // ustar: prefix = leading path (<=155), name = trailing component (<=100)
         let mut split = None;
-        for (i, &b) in nb.iter().enumerate().rev() {
-            if b == b'/' && i <= 155 && nb.len() - i - 1 <= 100 && nb.len() - i - 1 > 0 {
-                split = Some(i);
-                break;
+        for i in 0..nb.len() {
+            if nb[i] == b'/' {
+                let plen = i;
+                let tlen = nb.len() - i - 1;
+                if plen > 0 && plen <= 155 && tlen > 0 && tlen <= 100 {
+                    split = Some(i);
+                    break;
+                }
             }
         }
         let i = split.ok_or_else(|| format!("tar: path too long: {}", name))?;
-        h[..i].copy_from_slice(&nb[..i]);
-        h[345..345 + (nb.len() - i - 1)].copy_from_slice(&nb[i + 1..]);
+        h[345..345 + i].copy_from_slice(&nb[..i]);
+        let tail = &nb[i + 1..];
+        h[..tail.len()].copy_from_slice(tail);
     }
     put_octal(&mut h[100..108], if is_dir { 0o755 } else { 0o644 });
     put_octal(&mut h[108..116], 0);
@@ -90,15 +96,63 @@ pub struct TarItem {
     pub data: Vec<u8>,
 }
 
+fn cstr(b: &[u8]) -> String {
+    let len = b.iter().position(|&x| x == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..len]).to_string()
+}
+
+/// Parse PAX extended header records: "<len> key=value\n".
+fn parse_pax(data: &[u8], path: &mut Option<String>, size: &mut Option<u64>) {
+    let mut p = 0usize;
+    while p < data.len() {
+        // read decimal length until space
+        let sp = match data[p..].iter().position(|&b| b == b' ') {
+            Some(i) => p + i,
+            None => break,
+        };
+        let len_str = String::from_utf8_lossy(&data[p..sp]);
+        let rec_len: usize = match len_str.trim().parse() {
+            Ok(v) if v > 0 => v,
+            _ => break,
+        };
+        if p + rec_len > data.len() || rec_len < (sp - p) + 2 {
+            break;
+        }
+        let rec = &data[sp + 1..p + rec_len];
+        // strip trailing newline
+        let rec = if rec.last() == Some(&b'\n') { &rec[..rec.len() - 1] } else { rec };
+        if let Some(eq) = rec.iter().position(|&b| b == b'=') {
+            let key = &rec[..eq];
+            let val = &rec[eq + 1..];
+            if key == b"path" {
+                *path = Some(String::from_utf8_lossy(val).to_string());
+            } else if key == b"size" {
+                if let Ok(s) = String::from_utf8_lossy(val).trim().parse::<u64>() {
+                    *size = Some(s);
+                }
+            }
+        }
+        p += rec_len;
+    }
+}
+
 fn parse_tar(data: &[u8]) -> Result<Vec<TarItem>, String> {
     let mut out = Vec::new();
     let mut p = 0usize;
-    while p + 512 <= data.len() {
-        let h = &data[p..p + 512];
-        if h.iter().all(|&b| b == 0) {
+    let mut pax_path: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
+    let mut gnu_name: Option<String> = None;
+    while p < data.len() {
+        if data[p..].iter().all(|&b| b == 0) {
             break;
         }
-        // checksum
+        if p + 512 > data.len() {
+            return Err(format!(
+                "tar: truncated header ({} trailing bytes)",
+                data.len() - p
+            ));
+        }
+        let h = &data[p..p + 512];
         let stored = parse_octal(&h[148..156])?;
         let mut sum = 0u32;
         for (i, &b) in h.iter().enumerate() {
@@ -107,40 +161,62 @@ fn parse_tar(data: &[u8]) -> Result<Vec<TarItem>, String> {
         if sum != stored as u32 {
             return Err("tar: header checksum mismatch".into());
         }
-        let name_raw = &h[0..100];
-        let name_len = name_raw.iter().position(|&b| b == 0).unwrap_or(100);
-        let name0 = String::from_utf8_lossy(&name_raw[..name_len]).to_string();
-        let prefix_raw = &h[345..500];
-        let prefix_len = prefix_raw.iter().position(|&b| b == 0).unwrap_or(155);
-        let prefix = String::from_utf8_lossy(&prefix_raw[..prefix_len]).to_string();
-        let name = if !prefix.is_empty() {
-            format!("{}/{}", prefix, name0)
-        } else {
-            name0
-        };
-        let size = parse_octal(&h[124..136])?;
         let typeflag = h[156];
-        let is_dir = typeflag == b'5' || name.ends_with('/');
+        let hdr_size = parse_octal(&h[124..136])?;
         p += 512;
-        let data_len = if is_dir || typeflag == b'0' || typeflag == 0 {
-            size as usize
-        } else {
-            size as usize // skip linked/etc data if any
-        };
-        if p + data_len > data.len() {
+        let data_len = hdr_size as usize;
+        if p.checked_add(data_len).map(|e| e > data.len()).unwrap_or(true) {
             return Err("tar: truncated entry data".into());
         }
+        let payload = &data[p..p + data_len];
+        let padded = p + data_len + ((512 - (data_len % 512)) % 512);
+        match typeflag {
+            b'x' => {
+                parse_pax(payload, &mut pax_path, &mut pax_size);
+                p = padded;
+                continue;
+            }
+            b'g' => {
+                p = padded;
+                continue;
+            }
+            b'L' => {
+                gnu_name = Some(cstr(payload));
+                p = padded;
+                continue;
+            }
+            b'K' => {
+                p = padded;
+                continue;
+            }
+            _ => {}
+        }
+        let name0 = cstr(&h[0..100]);
+        let prefix = cstr(&h[345..500]);
+        let mut name = gnu_name.take().unwrap_or_else(|| {
+            if !prefix.is_empty() {
+                format!("{}/{}", prefix, name0)
+            } else {
+                name0
+            }
+        });
+        if let Some(pp) = pax_path.take() {
+            name = pp;
+        }
+        let size = pax_size.take().unwrap_or(hdr_size);
+        let is_dir = typeflag == b'5' || name.ends_with('/');
         if typeflag == b'0' || typeflag == 0 || is_dir {
             out.push(TarItem {
                 name,
                 is_dir,
                 size,
-                data: if is_dir { Vec::new() } else { data[p..p + data_len].to_vec() },
+                data: if is_dir { Vec::new() } else { payload.to_vec() },
             });
         }
-        p += data_len;
-        let pad = (512 - (data_len % 512)) % 512;
-        p += pad;
+        p = padded;
+        if p > data.len() {
+            return Err("tar: truncated padding".into());
+        }
     }
     Ok(out)
 }
@@ -154,8 +230,20 @@ pub fn tar_extract_bytes(data: &[u8], outdir: &std::path::Path) -> Result<usize,
     let items = parse_tar(data)?;
     std::fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
     let mut files = 0usize;
+    let mut seen = std::collections::HashSet::new();
     for it in &items {
+        let trimmed = it.name.trim_start_matches("./");
+        if trimmed.is_empty() || trimmed == "." || it.name == "." || it.name == "./" {
+            continue;
+        }
         let rel = sanitize_path(&it.name)?;
+        let key = rel.to_string_lossy().replace('/', "\\").to_lowercase();
+        if !seen.insert(key.clone()) {
+            return Err(format!(
+                "refusing to write '{}': case-insensitive name collision with another archive entry",
+                key
+            ));
+        }
         let dest = outdir.join(&rel);
         if it.is_dir {
             std::fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
@@ -173,4 +261,30 @@ pub fn tar_extract_bytes(data: &[u8], outdir: &std::path::Path) -> Result<usize,
 pub fn tar_extract(path: &std::path::Path, outdir: &std::path::Path) -> Result<usize, String> {
     let data = std::fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
     tar_extract_bytes(&data, outdir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_path_roundtrip() {
+        let deep = format!("{}/{}/{}/{}", "a".repeat(40), "b".repeat(40), "c".repeat(40), "file.txt");
+        assert!(deep.len() > 100);
+        let entries = vec![Entry {
+            path: deep.clone(),
+            is_dir: false,
+            mtime: 5,
+            size: 3,
+            crc32: 0,
+            sha256: [0; 32],
+            stream_offset: 0,
+            data: b"abc".to_vec(),
+        }];
+        let bytes = tar_create_bytes(&entries).unwrap();
+        let items = parse_tar(&bytes).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, deep);
+        assert_eq!(items[0].data, b"abc");
+    }
 }
