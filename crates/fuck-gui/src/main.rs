@@ -110,6 +110,7 @@ enum Pending {
 
 enum Modal {
     None,
+    PickInput,
     Compress(CompressDialog),
     Password(PasswordDialog),
     Message { title: String, text: String },
@@ -120,6 +121,8 @@ enum Modal {
 enum MenuAct {
     OpenArchive,
     AddCompress,
+    AddFiles,
+    AddFolder,
     Extract,
     Test,
     Refresh,
@@ -477,8 +480,13 @@ impl eframe::App for FuckApp {
                             act = Some(MenuAct::OpenArchive);
                             ui.close();
                         }
-                        if ui.button("添加压缩…").clicked() {
-                            act = Some(MenuAct::AddCompress);
+                        ui.separator();
+                        if ui.button("添加文件…").clicked() {
+                            act = Some(MenuAct::AddFiles);
+                            ui.close();
+                        }
+                        if ui.button("添加文件夹…").clicked() {
+                            act = Some(MenuAct::AddFolder);
                             ui.close();
                         }
                         ui.separator();
@@ -488,8 +496,12 @@ impl eframe::App for FuckApp {
                         }
                     });
                     ui.menu_button("压缩", |ui| {
-                        if ui.button("开始压缩…").clicked() {
+                        if ui.button("添加文件或文件夹…").clicked() {
                             act = Some(MenuAct::AddCompress);
+                            ui.close();
+                        }
+                        if ui.button("添加文件夹…").clicked() {
+                            act = Some(MenuAct::AddFolder);
                             ui.close();
                         }
                         if ui.button("解压到…").clicked() {
@@ -665,16 +677,28 @@ impl eframe::App for FuckApp {
                     }
                 }
                 MenuAct::AddCompress => {
+                    self.modal = Modal::PickInput;
+                }
+                MenuAct::AddFiles => {
                     if let Some(files) = rfd::FileDialog::new()
                         .set_title("选择要压缩的文件（可多选）")
                         .pick_files()
                     {
                         self.open_compress_dialog(files);
-                    } else if let Some(dir) = rfd::FileDialog::new()
-                        .set_title("或选择一个文件夹")
-                        .pick_folder()
-                    {
-                        self.open_compress_dialog(vec![dir]);
+                    }
+                }
+                MenuAct::AddFolder => {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("选择要压缩的文件夹（可多选）")
+                        .pick_folders()
+                        .or_else(|| {
+                            rfd::FileDialog::new()
+                                .set_title("选择要压缩的文件夹")
+                                .pick_folder()
+                                .map(|d| vec![d])
+                        });
+                    if let Some(dirs) = picked {
+                        self.open_compress_dialog(dirs);
                     }
                 }
                 MenuAct::Extract => {
@@ -769,6 +793,58 @@ impl FuckApp {
                 });
                 if !close {
                     self.modal = Modal::Info(text);
+                }
+            }
+            Modal::PickInput => {
+                let mut cancel = false;
+                let mut do_files = false;
+                let mut do_folder = false;
+                egui::Modal::new(egui::Id::new("pick_modal")).show(ctx, |ui| {
+                    ui.set_width(400.0);
+                    ui.label(egui::RichText::new("添加到压缩").size(15.0).strong().color(C_FG));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("选择要压缩的内容：").size(12.5).color(C_MUTED));
+                    ui.add_space(10.0);
+                    let bw = 180.0;
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("📄  选择文件…").color(Color32::WHITE).strong()).fill(C_BLUE).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(bw, 44.0))).clicked() {
+                            do_files = true;
+                        }
+                        if ui.add(egui::Button::new(egui::RichText::new("📁  选择文件夹…").color(C_FG).strong()).fill(Color32::from_rgb(0xea, 0xf1, 0xfb)).stroke(Stroke::new(1.0_f32, C_PILL_LINE)).corner_radius(CornerRadius::same(6)).min_size(Vec2::new(bw, 44.0))).clicked() {
+                            do_folder = true;
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("文件可多选；文件夹可多选，也可以直接把文件或文件夹拖进窗口。").size(11.5).color(C_DIM));
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+                if do_files {
+                    if let Some(files) = rfd::FileDialog::new()
+                        .set_title("选择要压缩的文件（可多选）")
+                        .pick_files()
+                    {
+                        self.open_compress_dialog(files);
+                    }
+                } else if do_folder {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("选择要压缩的文件夹（可多选）")
+                        .pick_folders()
+                        .or_else(|| {
+                            rfd::FileDialog::new()
+                                .set_title("选择要压缩的文件夹")
+                                .pick_folder()
+                                .map(|d| vec![d])
+                        });
+                    if let Some(dirs) = picked {
+                        self.open_compress_dialog(dirs);
+                    }
+                } else if !cancel {
+                    self.modal = Modal::PickInput;
                 }
             }
             Modal::Password(mut d) => {
