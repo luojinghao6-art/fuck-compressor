@@ -2,6 +2,7 @@
 //! listing / preview / extraction logic lives in fuck-core; this is a thin, panic-safe glue layer.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -16,6 +17,8 @@ struct Session {
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// Cancellation flag for the running nativeExtractProgress call (set by nativeCancelExtract).
+static EXTRACT_CANCEL: AtomicBool = AtomicBool::new(false);
 
 fn jstr(env: &mut JNIEnv, s: &str) -> jstring {
     match env.new_string(s) {
@@ -265,15 +268,26 @@ pub extern "system" fn Java_com_fuck_compressor_Native_nativeCompress<'local>(
     }
 }
 
-/// Extract the whole archive into `outdir` (directory in app private storage; created if needed).
-/// Returns the number of extracted files. Throws java.lang.Exception(message) on failure.
+/// Cancel the running nativeExtractProgress call (thread-safe, may be called from any thread).
 #[no_mangle]
-pub extern "system" fn Java_com_fuck_compressor_Native_nativeExtract<'local>(
+pub extern "system" fn Java_com_fuck_compressor_Native_nativeCancelExtract<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) {
+    EXTRACT_CANCEL.store(true, Ordering::Relaxed);
+}
+
+/// Extract the whole archive into `outdir` with progress + cancellation.
+/// Returns the number of extracted files, or -1 when cancelled by nativeCancelExtract().
+/// `progress` may be null or an object with `void onProgress(long done, long total)`.
+#[no_mangle]
+pub extern "system" fn Java_com_fuck_compressor_Native_nativeExtractProgress<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     archive: JString<'local>,
     outdir: JString<'local>,
     password: JString<'local>,
+    progress: jni::objects::JObject<'local>,
 ) -> jint {
     let arc = match read_jstring(&mut env, &archive) {
         Ok(s) => s,
@@ -287,8 +301,38 @@ pub extern "system" fn Java_com_fuck_compressor_Native_nativeExtract<'local>(
         Ok(s) => s,
         Err(e) => return throw(&mut env, &e),
     };
-    match fuck_core::extract(Path::new(&arc), Path::new(&out), opt_pw(&pw)) {
-        Ok(s) => s.files as jint,
+    EXTRACT_CANCEL.store(false, Ordering::Relaxed);
+    let mut cb_ref: Option<GlobalRef> = None;
+    let mut vm: Option<jni::JavaVM> = None;
+    if !progress.is_null() {
+        if let Ok(g) = env.new_global_ref(&progress) {
+            cb_ref = Some(g);
+            vm = env.get_java_vm().ok();
+        }
+    }
+    let mut last = Instant::now();
+    let mut cb = |done: u64, total: u64| {
+        if last.elapsed().as_millis() < 80 && done < total {
+            return;
+        }
+        last = Instant::now();
+        if let (Some(vm), Some(cb)) = (vm.as_ref(), cb_ref.as_ref()) {
+            if let Ok(mut e2) = vm.attach_current_thread() {
+                let r = e2.call_method(
+                    cb,
+                    "onProgress",
+                    "(JJ)V",
+                    &[JValue::Long(done as i64), JValue::Long(total as i64)],
+                );
+                if r.is_err() {
+                    let _ = e2.exception_clear();
+                }
+            }
+        }
+    };
+    match fuck_core::extract_cb(Path::new(&arc), Path::new(&out), opt_pw(&pw), &mut cb, &EXTRACT_CANCEL) {
+        Ok(Some(s)) => s.files as jint,
+        Ok(None) => -1,
         Err(e) => throw(&mut env, &e),
     }
 }

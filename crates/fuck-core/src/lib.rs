@@ -297,6 +297,119 @@ pub fn list(archive_path: &Path, password: Option<&str>) -> Result<(Format, Vec<
     Ok((fmt, items))
 }
 
+/// Like [`extract`], but reports progress in bytes via `cb(done, total)` and stops with
+/// `Ok(None)` when `cancel` is set (files written so far stay on disk; the caller removes them).
+pub fn extract_cb(
+    archive_path: &Path,
+    outdir: &Path,
+    password: Option<&str>,
+    cb: &mut (dyn FnMut(u64, u64) + Send),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<ExtractSummary>, String> {
+    use std::sync::atomic::Ordering;
+    let head = read_head(archive_path, 512)?;
+    let fmt = detect_format(&head)?;
+    if password.is_some() && fmt != Format::Fuck {
+        return Err(format!("密码只支持 .fuck 格式（{} 格式不支持加密）", fmt.label()));
+    }
+    let files = match fmt {
+        Format::Fuck => match format::extract_fuck_cb(archive_path, outdir, password, cb, cancel)? {
+            Some(n) => n,
+            None => return Ok(None),
+        },
+        Format::Zip => {
+            let data = fs::read(archive_path).map_err(|e| format!("cannot read {}: {}", archive_path.display(), e))?;
+            let items = zip::parse_zip_central(&data)?;
+            let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+            let rels = archive::validate_extract_paths(&names)?;
+            let total: u64 = items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
+            fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
+            cb(0, total);
+            let mut done = 0u64;
+            let mut files = 0usize;
+            for (it, rel) in items.iter().zip(rels.iter()) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let dest = outdir.join(rel);
+                if it.is_dir {
+                    fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
+                    continue;
+                }
+                let bytes = zip::zip_entry_from(&data, &items, &it.name)?;
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+                }
+                fs::write(&dest, &bytes).map_err(|e| format!("cannot write {}: {}", dest.display(), e))?;
+                files += 1;
+                done = done.saturating_add(it.size);
+                cb(done.min(total), total);
+            }
+            cb(total, total);
+            files
+        }
+        Format::Tar => {
+            let data = fs::read(archive_path).map_err(|e| format!("cannot read {}: {}", archive_path.display(), e))?;
+            match tar_extract_cb(&data, outdir, cb, cancel)? {
+                Some(n) => n,
+                None => return Ok(None),
+            }
+        }
+        Format::TarGz => {
+            let raw = fs::read(archive_path).map_err(|e| format!("cannot read {}: {}", archive_path.display(), e))?;
+            let data = gzip::gzip_decompress(&raw)?;
+            match tar_extract_cb(&data, outdir, cb, cancel)? {
+                Some(n) => n,
+                None => return Ok(None),
+            }
+        }
+    };
+    Ok(Some(ExtractSummary { format: fmt, files, outdir: outdir.to_path_buf() }))
+}
+
+fn tar_extract_cb(
+    data: &[u8],
+    outdir: &Path,
+    cb: &mut (dyn FnMut(u64, u64) + Send),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<usize>, String> {
+    use std::sync::atomic::Ordering;
+    let items = tar::tar_list_bytes(data)?;
+    let items: Vec<&tar::TarItem> = items
+        .iter()
+        .filter(|it| {
+            let trimmed = it.name.trim_start_matches("./");
+            !(trimmed.is_empty() || trimmed == "." || it.name == "." || it.name == "./")
+        })
+        .collect();
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    let rels = archive::validate_extract_paths(&names)?;
+    let total: u64 = items.iter().filter(|i| !i.is_dir).map(|i| i.data.len() as u64).sum();
+    fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
+    cb(0, total);
+    let mut done = 0u64;
+    let mut files = 0usize;
+    for (it, rel) in items.iter().zip(rels.iter()) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let dest = outdir.join(rel);
+        if it.is_dir {
+            fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+        }
+        fs::write(&dest, &it.data).map_err(|e| format!("cannot write {}: {}", dest.display(), e))?;
+        files += 1;
+        done = done.saturating_add(it.data.len() as u64);
+        cb(done.min(total), total);
+    }
+    cb(total, total);
+    Ok(Some(files))
+}
+
 /// Read one entry's original bytes from any supported archive (for preview etc.).
 pub fn read_entry(archive_path: &Path, entry_path: &str, password: Option<&str>) -> Result<Vec<u8>, String> {
     let head = read_head(archive_path, 512)?;

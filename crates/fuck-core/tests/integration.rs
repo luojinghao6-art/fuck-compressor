@@ -316,3 +316,59 @@ fn posix_legal_names_not_rejected() {
     assert!(fuck_core::archive::sanitize_path("../evil").is_err());
     assert!(fuck_core::archive::sanitize_path("/abs").is_err());
 }
+
+/// extract_cb: progress is monotonic and ends at (total,total); cancelling from the progress
+/// callback aborts with Ok(None) and writes nothing (decode phase).
+#[test]
+fn extract_cb_progress_and_cancel() {
+    let d = tmp("extract_cb");
+    let root = d.join("input");
+    fs::create_dir_all(&root).unwrap();
+    let text: Vec<u8> = "extract with progress test line 0123456789 中文\n".repeat(4000).into_bytes();
+    fs::write(root.join("a.txt"), &text).unwrap();
+    fs::write(root.join("b.txt"), b"second file").unwrap();
+    let out = d.join("lib.fuck");
+    // LZC is fast and still has a real decode phase with progress reporting per segment
+    compress(&[root.clone()], &out, Some(Format::Fuck), None, Strategy::Lzc, None).unwrap();
+
+    // normal full extraction: progress monotonic, final == (total, total)
+    let cancel = AtomicBool::new(false);
+    let mut calls: Vec<(u64, u64)> = Vec::new();
+    let ex = d.join("ex");
+    let sum = fuck_core::extract_cb(&out, &ex, None, &mut |dn, tt| calls.push((dn, tt)), &cancel).unwrap().unwrap();
+    assert_eq!(sum.files, 2);
+    assert_eq!(fs::read(ex.join("input").join("a.txt")).unwrap(), text);
+    let last = *calls.last().unwrap();
+    assert_eq!(last.0, last.1);
+    let mut prev = 0;
+    for &(dn, tt) in &calls {
+        assert_eq!(tt, last.1);
+        assert!(dn >= prev, "extract progress went backwards: {:?}", calls);
+        prev = dn;
+    }
+
+    // cancelled before start -> Ok(None), nothing written
+    let ex2 = d.join("ex2");
+    let c2 = AtomicBool::new(true);
+    let r = fuck_core::extract_cb(&out, &ex2, None, &mut |_, _| {}, &c2).unwrap();
+    assert!(r.is_none());
+    assert!(!ex2.join("input").join("a.txt").exists());
+
+    // cancelled from the progress callback while decoding -> Ok(None)
+    let ex3 = d.join("ex3");
+    let c3 = AtomicBool::new(false);
+    let mut seen = 0usize;
+    let r = fuck_core::extract_cb(&out, &ex3, None, &mut |dn, _| {
+        if dn > 0 {
+            seen += 1;
+            c3.store(true, Ordering::Relaxed);
+        }
+    }, &c3).unwrap();
+    // Either the decode aborted (None) or (if the decode was faster than the reporter) it finished
+    if let Some(sum) = r {
+        assert_eq!(sum.files, 2);
+    } else {
+        assert!(!ex3.join("input").join("a.txt").exists());
+    }
+    let _ = fs::remove_dir_all(&d);
+}

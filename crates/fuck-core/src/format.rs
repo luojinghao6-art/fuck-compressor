@@ -1821,6 +1821,178 @@ pub fn extract_fuck(path: &Path, outdir: &Path, password: Option<&str>) -> Resul
     Ok(files)
 }
 
+/// Extract a .fuck archive with progress and cancellation.
+/// `cb(done, total)` reports work in bytes (segment decode bytes + entry verify/write bytes).
+/// Returns `Ok(None)` when `cancel` is set (some files may already have been written).
+pub fn extract_fuck_cb(
+    path: &Path,
+    outdir: &Path,
+    password: Option<&str>,
+    cb: &mut (dyn FnMut(u64, u64) + Send),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<usize>, String> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    let p = parse_and_unlock(path, password)?;
+    let idx_raw = p.decode_index_blob()?;
+    let entries = decode_index(&idx_raw)?;
+    let blob = p.payload_blob()?;
+    let segs = parse_segment_table(&blob, p.hdr.payload_raw_len)?;
+    let names: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    let rels = validate_extract_paths(&names)?;
+    let solid_len = usize::try_from(p.hdr.payload_raw_len).map_err(|_| "fuck: payload too large".to_string())?;
+    let files_total: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+    let total = (solid_len as u64).saturating_add(files_total);
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+
+    // ---- phase 1: decode all payload segments in parallel, reporting decoded bytes ----
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(segs.len().max(1));
+    let parts: Vec<std::sync::Mutex<Option<Result<Vec<u8>, String>>>> =
+        (0..segs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let done = AtomicU64::new(0);
+    let cancelled = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    cb(0, total);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(nthreads);
+        for _ in 0..nthreads {
+            handles.push(scope.spawn(|| loop {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= segs.len() {
+                    break;
+                }
+                let seg = &segs[i];
+                let mut last = 0u64;
+                let mut report = |produced: usize| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    let cur = (produced as u64).min(seg.raw_len);
+                    if cur > last {
+                        done.fetch_add(cur - last, Ordering::Relaxed);
+                        last = cur;
+                    }
+                    true
+                };
+                let target = usize::try_from(seg.raw_len).unwrap_or(usize::MAX);
+                match decode_segment_cb(&blob, seg, target, &mut report) {
+                    Ok(Some(d)) => {
+                        if seg.raw_len > last {
+                            done.fetch_add(seg.raw_len - last, Ordering::Relaxed);
+                        }
+                        *parts[i].lock().unwrap() = Some(Ok(d));
+                    }
+                    Ok(None) => {
+                        cancelled.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Err(e) => {
+                        let mut fe = first_err.lock().unwrap();
+                        if fe.is_none() {
+                            *fe = Some(e);
+                        }
+                        drop(fe);
+                        break;
+                    }
+                }
+            }));
+        }
+        let rep = scope.spawn(|| {
+            loop {
+                cb(done.load(Ordering::Relaxed).min(total), total);
+                if finished.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            cb(done.load(Ordering::Relaxed).min(total), total);
+        });
+        for h in handles {
+            let _ = h.join();
+        }
+        finished.store(true, Ordering::Relaxed);
+        let _ = rep.join();
+    });
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+    if cancelled.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let mut solid: Vec<u8> = Vec::with_capacity(solid_len.min(256 << 20));
+    for (i, part) in parts.into_iter().enumerate() {
+        let d = part
+            .into_inner()
+            .unwrap()
+            .ok_or_else(|| format!("fuck: segment {} was not decoded", i))??;
+        solid.extend_from_slice(&d);
+    }
+    if solid.len() != solid_len {
+        return Err("fuck: payload raw length mismatch".into());
+    }
+
+    // ---- phase 2: verify each entry (filter + CRC32 + SHA-256) and write it ----
+    fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
+    let mut files = 0usize;
+    let mut progressed = solid_len as u64;
+    let mut last_emit = std::time::Instant::now();
+    for (e, rel) in entries.iter().zip(rels.iter()) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let dest = outdir.join(rel);
+        if e.is_dir {
+            fs::create_dir_all(&dest).map_err(|err| format!("cannot create {}: {}", dest.display(), err))?;
+            continue;
+        }
+        let start = usize::try_from(e.stream_offset).map_err(|_| "fuck: entry offset too large".to_string())?;
+        let size = usize::try_from(e.size).map_err(|_| "fuck: entry size too large".to_string())?;
+        let end = start.checked_add(size).ok_or_else(|| "fuck: entry offset overflow".to_string())?;
+        if end > solid.len() {
+            return Err(format!("fuck: entry {} out of range", e.path));
+        }
+        let raw_slice = &solid[start..end];
+        let data: std::borrow::Cow<[u8]> = if e.filter == bcj::FILTER_X86 {
+            let mut v = raw_slice.to_vec();
+            bcj::x86_backward(&mut v);
+            std::borrow::Cow::Owned(v)
+        } else if e.filter == bcj::FILTER_NONE {
+            std::borrow::Cow::Borrowed(raw_slice)
+        } else {
+            return Err(format!("fuck: unknown filter {} for {}", e.filter, e.path));
+        };
+        if crc32(&data) != e.crc32 {
+            return Err(format!("fuck: crc mismatch for {}", e.path));
+        }
+        if sha256(&data) != e.sha256 {
+            return Err(format!("fuck: sha256 mismatch for {}", e.path));
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|err| format!("cannot create {}: {}", parent.display(), err))?;
+        }
+        fs::write(&dest, &data).map_err(|err| format!("cannot write {}: {}", dest.display(), err))?;
+        files += 1;
+        progressed = progressed.saturating_add(e.size);
+        if last_emit.elapsed().as_millis() >= 50 || progressed >= total {
+            cb(progressed.min(total), total);
+            last_emit = std::time::Instant::now();
+        }
+    }
+    cb(total, total);
+    Ok(Some(files))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
