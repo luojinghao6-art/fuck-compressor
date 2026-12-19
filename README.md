@@ -107,6 +107,7 @@ python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 - v0.1.0 / v0.2.x 旧 `.fuck` 存档均不兼容。
 
 ## 变更记录
+- v0.4.0（GUI 大文件预览/打开修复，2026-12-19）：进度改为整条目单调（不再按 4 MiB 段重置）；文本/hex 预览只解码前 256 KiB 前缀、图片大跨段走并行；新增并行单条目读取 `read_entry_fast`（46 MiB 条目 ~115s → ~29s）。详见 `docs/gui.md`。
 - v0.4.0（性能）：新增 FCM-Lite（codec 5，balanced 策略，GUI 默认均衡档）；并行解密；CRC32 硬件加速；FCM 热路径优化（常量表/扁平 StateMap/倒数表）。
 - v0.4.0：payload 分段（version=3，payload_codec=4 mixed）：按文件边界识别不可压文件单独 store 段，可压段各自选 min(FCM, LZC-9)；二进制目录 95.7%→93.7%（比 v0.3 省 2.1%）；旧 version=2 存档明确提示不兼容；mixed_incompressible_segments 回归测试。
 - v0.3.0：FCM 加 order-8 + 4 个稀疏上下文（二进制 -4.3%，文本 -0.5~1%）；新增自研 x86 BCJ 预处理（按文件自动检测，索引入 filter 字段，格式 version=2）；旧版存档明确报错。

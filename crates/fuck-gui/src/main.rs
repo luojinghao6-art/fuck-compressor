@@ -81,7 +81,9 @@ impl ArchiveView {
 }
 
 enum TaskOut {
-    Preview(Result<(u64, usize, u64, Vec<u8>), (u64, usize, String)>),
+    /// (preview_gen, row, real_size, complete, bytes) — `complete == false` means `bytes` is only
+    /// a decoded prefix of the entry (large text/binary files are previewed from a prefix).
+    Preview(Result<(u64, usize, u64, bool, Vec<u8>), (u64, usize, String)>),
     Reader(u64, Result<Arc<Mutex<fuck_core::ArchiveReader>>, String>),
     Listed(Result<ArchiveView, String>),
     Compressed(Result<(ArchiveView, String, Option<String>), String>),
@@ -579,14 +581,14 @@ impl FuckApp {
                         }
                     }
                 }
-                TaskOut::Preview(Ok((gen, row, real_size, bytes))) => {
+                TaskOut::Preview(Ok((gen, row, real_size, complete, bytes))) => {
                     if gen == self.preview_gen && self.selected == Some(row) {
                         let name = self
                             .archive
                             .as_ref()
                             .and_then(|a| a.rows.get(row).map(|r| r.name.clone()))
                             .unwrap_or_default();
-                        self.preview_state = make_preview(ctx, &name, real_size, bytes);
+                        self.preview_state = make_preview(ctx, &name, real_size, complete, bytes);
                     }
                 }
                 TaskOut::Preview(Err((gen, row, e))) => {
@@ -1758,19 +1760,19 @@ impl FuckApp {
             let txp = tx.clone();
             let ctxp = ctx2.clone();
             let res = (|| -> Result<(String, String), String> {
-                // Fresh reader: slow extraction here must not block previews in the main reader.
-                let mut r = fuck_core::ArchiveReader::open(&a.path, pw.as_deref())?;
+                // Parallel segment decode on all cores: the single-threaded lazy reader needs
+                // ~2 minutes for a 46 MB entry in FCM segments, this takes ~20 s. Progress is
+                // monotonic over the whole entry (0 -> file size), never per segment.
                 let mut last = std::time::Instant::now();
-                let bytes = r
-                    .read_entry_cb(&row.name, &mut |d, t| {
-                        if last.elapsed().as_millis() >= 80 || d >= t {
-                            last = std::time::Instant::now();
-                            let _ = txp.send(TaskOut::Progress(d as u64, t as u64));
-                            ctxp.request_repaint();
-                        }
-                        true
-                    })?
-                    .ok_or_else(|| "cancelled".to_string())?;
+                let no_cancel = std::sync::atomic::AtomicBool::new(false);
+                let bytes = fuck_core::read_entry_fast(&a.path, &row.name, pw.as_deref(), &mut |d, t| {
+                    if last.elapsed().as_millis() >= 80 || d >= t {
+                        last = std::time::Instant::now();
+                        let _ = txp.send(TaskOut::Progress(d, t));
+                        ctxp.request_repaint();
+                    }
+                }, &no_cancel)?
+                .ok_or_else(|| "cancelled".to_string())?;
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| format!("无法创建临时目录：{}", e))?;
                 }
@@ -1828,18 +1830,16 @@ impl FuckApp {
             let txp = tx.clone();
             let ctxp = ctx2.clone();
             let res = (|| -> Result<(String, String), String> {
-                let mut r = fuck_core::ArchiveReader::open(&a.path, pw.as_deref())?;
                 let mut last = std::time::Instant::now();
-                let bytes = r
-                    .read_entry_cb(&row.name, &mut |d, t| {
-                        if last.elapsed().as_millis() >= 80 || d >= t {
-                            last = std::time::Instant::now();
-                            let _ = txp.send(TaskOut::Progress(d as u64, t as u64));
-                            ctxp.request_repaint();
-                        }
-                        true
-                    })?
-                    .ok_or_else(|| "cancelled".to_string())?;
+                let no_cancel = std::sync::atomic::AtomicBool::new(false);
+                let bytes = fuck_core::read_entry_fast(&a.path, &row.name, pw.as_deref(), &mut |d, t| {
+                    if last.elapsed().as_millis() >= 80 || d >= t {
+                        last = std::time::Instant::now();
+                        let _ = txp.send(TaskOut::Progress(d, t));
+                        ctxp.request_repaint();
+                    }
+                }, &no_cancel)?
+                .ok_or_else(|| "cancelled".to_string())?;
                 std::fs::write(&dest, &bytes).map_err(|e| format!("无法写入 {}：{}", dest.display(), e))?;
                 Ok((format!("已另存为：{}", dest.display()), dest.to_string_lossy().to_string()))
             })();
@@ -1896,60 +1896,121 @@ impl FuckApp {
             let tx = self.tx.clone();
             let ctx2 = ctx.clone();
             let name = row.name.clone();
+            let arch_path = a.path.clone();
+            let pw = self.archive_pw.clone();
             std::thread::spawn(move || {
-                // wait for the reader lock without blocking cancellation
-                let res = loop {
+                let ext = Path::new(&name)
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let is_img = img_ext(&ext);
+                let previewable = is_img || ext == "ico" || ext == "svg" || text_ext(&ext);
+                // Full bytes are only needed to decode an image; text/hex previews read a prefix
+                // and stop decoding as soon as it is available.
+                let max_bytes: usize = if is_img { usize::MAX } else { PREVIEW_PREFIX };
+                let want: u64 = if is_img { u64::MAX } else { PREVIEW_PREFIX as u64 };
+                enum Plan {
+                    Note(String),
+                    Lazy,
+                    Parallel,
+                }
+                let plan = loop {
                     if cancel.load(Ordering::Relaxed) {
                         break None;
                     }
                     match rd.try_lock() {
                         Ok(mut g) => {
-                            let cost = g.entry_decode_cost(&name);
-                            let ext = Path::new(&name)
-                                .extension()
-                                .map(|e| e.to_string_lossy().to_lowercase())
-                                .unwrap_or_default();
-                            let previewable = img_ext(&ext) || ext == "ico" || ext == "svg" || text_ext(&ext);
+                            let (cost, max_seg) = g.entry_decode_cost_segments(&name, want);
                             if !previewable && cost > 512 * 1024 {
-                                let _ = tx.send(TaskOut::PreviewNote(
-                                    gen,
-                                    i,
-                                    format!(
-                                        "此文件是二进制文件，位于 FCM 高压缩段深处：在线预览需先解码约 {}（约 {} 秒）。\n双击列表或点「用默认程序打开」可在后台解压后用系统程序打开；也可点「解压到…」整包解压。",
-                                        human(cost),
-                                        cost / 150_000
-                                    ),
-                                ));
-                                ctx2.request_repaint();
-                                break None;
+                                break Some(Plan::Note(format!(
+                                    "此文件是二进制文件，位于 FCM 高压缩段深处：在线预览需先解码约 {}（约 {} 秒）。\n双击列表或点「用默认程序打开」会在后台并行解压后用系统程序打开；也可点「解压到…」整包解压。",
+                                    human(cost),
+                                    cost / 300_000
+                                )));
                             }
-                            let mut last = std::time::Instant::now();
-                            let r = g.read_entry_cb(&name, &mut |done, target| {
-                                if cancel.load(Ordering::Relaxed) {
-                                    return false;
-                                }
-                                if last.elapsed().as_millis() >= 80 || done >= target {
-                                    last = std::time::Instant::now();
-                                    let _ = tx.send(TaskOut::PreviewProg(
-                                        gen, i, done as u64, target as u64,
-                                    ));
-                                    ctx2.request_repaint();
-                                }
-                                true
-                            });
-                            break Some(r);
+                            // A prefix still has to be decoded from the start of its FCM segment
+                            // (FCM is sequential). Parallel decoding only helps when the work
+                            // spans several segments: speedup ≈ cost / max_seg.
+                            if cost > PARALLEL_PREVIEW_COST && cost.saturating_mul(2) >= max_seg.saturating_mul(3) {
+                                break Some(Plan::Parallel);
+                            }
+                            break Some(Plan::Lazy);
                         }
                         Err(_) => std::thread::sleep(std::time::Duration::from_millis(15)),
                     }
                 };
-                let msg = match res {
+                let mut last = std::time::Instant::now();
+                let msg = match plan {
                     None => None,
-                    Some(Ok(Some(bytes))) => {
-                        let real = bytes.len() as u64;
-                        Some(TaskOut::Preview(Ok((gen, i, real, bytes))))
+                    Some(Plan::Note(text)) => {
+                        let _ = tx.send(TaskOut::PreviewNote(gen, i, text));
+                        ctx2.request_repaint();
+                        None
                     }
-                    Some(Ok(None)) => None, // cancelled; a newer selection owns the UI now
-                    Some(Err(e)) => Some(TaskOut::Preview(Err((gen, i, e)))),
+                    Some(Plan::Parallel) => {
+                        let mut prog_cb = |done: u64, target: u64| {
+                            if cancel.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if last.elapsed().as_millis() >= 80 || done >= target {
+                                last = std::time::Instant::now();
+                                let _ = tx.send(TaskOut::PreviewProg(gen, i, done, target));
+                                ctx2.request_repaint();
+                            }
+                        };
+                        let r = fuck_core::read_entry_fast(&arch_path, &name, pw.as_deref(), &mut prog_cb, &cancel);
+                        if cancel.load(Ordering::Relaxed) {
+                            None
+                        } else {
+                            match r {
+                                Ok(Some(bytes)) => {
+                                    let real = bytes.len() as u64;
+                                    Some(TaskOut::Preview(Ok((gen, i, real, true, bytes))))
+                                }
+                                Ok(None) => None,
+                                Err(e) => Some(TaskOut::Preview(Err((gen, i, e)))),
+                            }
+                        }
+                    }
+                    Some(Plan::Lazy) => {
+                        // wait for the reader lock without blocking cancellation
+                        let res = loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break None;
+                            }
+                            match rd.try_lock() {
+                                Ok(mut g) => {
+                                    let r = g.preview_entry_cb(&name, max_bytes, &mut |done, target| {
+                                        if cancel.load(Ordering::Relaxed) {
+                                            return false;
+                                        }
+                                        if last.elapsed().as_millis() >= 80 || done >= target {
+                                            last = std::time::Instant::now();
+                                            let _ = tx.send(TaskOut::PreviewProg(
+                                                gen, i, done as u64, target as u64,
+                                            ));
+                                            ctx2.request_repaint();
+                                        }
+                                        true
+                                    });
+                                    break Some(r);
+                                }
+                                Err(_) => std::thread::sleep(std::time::Duration::from_millis(15)),
+                            }
+                        };
+                        match res {
+                            None => None,
+                            Some(Ok(Some(pr))) => Some(TaskOut::Preview(Ok((
+                                gen,
+                                i,
+                                pr.total_size,
+                                pr.complete,
+                                pr.bytes,
+                            )))),
+                            Some(Ok(None)) => None, // cancelled; a newer selection owns the UI now
+                            Some(Err(e)) => Some(TaskOut::Preview(Err((gen, i, e)))),
+                        }
+                    }
                 };
                 if let Some(m) = msg {
                     let _ = tx.send(m);
@@ -1975,7 +2036,7 @@ impl FuckApp {
             let msg = match res {
                 Ok(bytes) => {
                     let real = bytes.len() as u64;
-                    TaskOut::Preview(Ok((gen, i, real, bytes)))
+                    TaskOut::Preview(Ok((gen, i, real, true, bytes)))
                 }
                 Err(e) => TaskOut::Preview(Err((gen, i, e))),
             };
@@ -3206,6 +3267,12 @@ fn draw_table(ui: &mut egui::Ui, _a: &ArchiveView, view: &[ViewRow], selected: &
     }
 }
 
+/// Bytes of a text/binary entry read for preview (text shows at most 256 KiB, hex 4 KiB).
+const PREVIEW_PREFIX: usize = 256 * 1024;
+/// FCM bytes to decode before a preview switches from the shared lazy reader to the parallel
+/// full-entry decoder (single-threaded lazy decode runs ~0.3 MB/s).
+const PARALLEL_PREVIEW_COST: u64 = 2 << 20;
+
 fn img_ext(ext: &str) -> bool {
     matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp")
 }
@@ -3292,7 +3359,13 @@ fn decode_text(bytes: &[u8], truncated: bool) -> (String, &'static str) {
     }
 }
 
-fn make_preview(ctx: &egui::Context, name: &str, _real_size: u64, bytes: Vec<u8>) -> PreviewState {
+fn make_preview(
+    ctx: &egui::Context,
+    name: &str,
+    real_size: u64,
+    complete: bool,
+    bytes: Vec<u8>,
+) -> PreviewState {
     let ext = Path::new(name)
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -3322,7 +3395,7 @@ fn make_preview(ctx: &egui::Context, name: &str, _real_size: u64, bytes: Vec<u8>
         );
     if force_text || looks_like_text(&bytes) {
         const CAP: usize = 256 * 1024;
-        let truncated = bytes.len() > CAP;
+        let truncated = bytes.len() > CAP || (!complete && real_size > bytes.len() as u64);
         let slice = &bytes[..bytes.len().min(CAP)];
         let (text, enc) = decode_text(slice, truncated);
         return PreviewState::Text { text, enc, truncated };
@@ -3352,7 +3425,8 @@ fn make_preview(ctx: &egui::Context, name: &str, _real_size: u64, bytes: Vec<u8>
         out.push_str("|\n");
         off = end;
     }
-    PreviewState::Hex { text: out, shown, total: bytes.len() }
+    let total = if complete { bytes.len() } else { real_size as usize };
+    PreviewState::Hex { text: out, shown, total }
 }
 
 fn pv_chip(ui: &mut egui::Ui, text: &str) {
@@ -3454,15 +3528,12 @@ fn draw_preview(
             ui.label(egui::RichText::new("正在准备预览…").size(12.0).color(C_DIM));
         }
         PreviewState::Loading => {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spinner();
                 let (d, t) = prog;
                 let text = if t > 0 {
-                    format!(
-                        "正在按需解码压缩段 {} / {}（已解码部分会被缓存，切换文件不再重复）…",
-                        human(d),
-                        human(t)
-                    )
+                    let pct = (d as f64 / t as f64 * 100.0).clamp(0.0, 100.0);
+                    format!("正在按需解码 {:.0}% · {} / {} …", pct, human(d), human(t))
                 } else {
                     "正在读取…".to_string()
                 };

@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use fuck_core::{compress, extract, list, Format, Strategy};
+use fuck_core::{compress, extract, list, ArchiveReader, Format, Strategy};
 
 fn tmp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("fuck_it_{}_{}", tag, std::process::id()));
@@ -97,5 +98,114 @@ fn single_file_compress() {
     let ex = d.join("ex");
     extract(&out, &ex, None).unwrap();
     assert_eq!(fs::read(ex.join("one.txt")).unwrap(), fs::read(&f).unwrap());
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// Multi-segment archive (5+ MB compressible text split into 4 MiB blocks): lazy prefix reads,
+/// whole-entry progress that never jumps backwards, parallel entry read and cancellation.
+#[test]
+fn preview_prefix_progress_and_parallel_read() {
+    let d = tmp("prefix_prog");
+    let root = d.join("input");
+    fs::create_dir_all(&root).unwrap();
+    let big: Vec<u8> = b"the quick brown fox jumps over the lazy dog 0123456789\n".repeat(100_000);
+    assert!(big.len() > 5 << 20, "test data must span several payload segments");
+    fs::write(root.join("big.txt"), &big).unwrap();
+    let small = b"tiny text file\n".repeat(50);
+    fs::write(root.join("small.txt"), &small).unwrap();
+    let out = d.join("lib.fuck");
+    compress(&[root.clone()], &out, Some(Format::Fuck), None, Strategy::Lzc, None).unwrap();
+    let big_name = "input/big.txt".to_string();
+
+    let mut rd = ArchiveReader::open(&out, None).unwrap();
+
+    // Prefix preview: only max_bytes are produced and flagged incomplete.
+    let mut calls: Vec<(usize, usize)> = Vec::new();
+    let pr = rd
+        .preview_entry_cb(&big_name, 100_000, &mut |done, total| {
+            calls.push((done, total));
+            true
+        })
+        .unwrap()
+        .unwrap();
+    assert!(!pr.complete);
+    assert_eq!(pr.total_size, big.len() as u64);
+    assert_eq!(pr.bytes.len(), 100_000);
+    assert_eq!(&pr.bytes[..], &big[..100_000]);
+    let mut prev = 0usize;
+    for &(done, total) in &calls {
+        assert_eq!(total, 100_000);
+        assert!(done >= prev, "prefix progress went backwards: {:?}", calls);
+        prev = done;
+    }
+    assert_eq!(calls.last().copied(), Some((100_000, 100_000)));
+
+    // Whole-entry lazy read: progress is monotonic over the entire entry (never per segment).
+    let mut calls: Vec<(usize, usize)> = Vec::new();
+    let full = rd
+        .read_entry_cb(&big_name, &mut |done, total| {
+            calls.push((done, total));
+            true
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(full, big);
+    let mut prev = 0usize;
+    for &(done, total) in &calls {
+        assert_eq!(total, big.len());
+        assert!(done >= prev, "entry progress went backwards: {:?}", calls);
+        prev = done;
+    }
+    assert_eq!(calls.last().copied(), Some((big.len(), big.len())));
+
+    // Entry that fits in max_bytes is complete and verified.
+    let pr = rd.preview_entry_cb("input/small.txt", 256 * 1024, &mut |_, _| true).unwrap().unwrap();
+    assert!(pr.complete);
+    assert_eq!(pr.total_size, small.len() as u64);
+    assert_eq!(pr.bytes, small);
+
+    // Parallel reader agrees with the lazy one, reports monotonic global progress, honors cancel.
+    let cancel = AtomicBool::new(false);
+    let mut pcalls: Vec<(u64, u64)> = Vec::new();
+    let fast = fuck_core::read_entry_fast(&out, &big_name, None, &mut |d_, t_| pcalls.push((d_, t_)), &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fast, big);
+    for w in pcalls.windows(2) {
+        assert!(w[0].0 <= w[1].0, "parallel progress went backwards: {:?}", pcalls);
+    }
+    for &(_, t) in &pcalls {
+        assert_eq!(t, big.len() as u64);
+    }
+    assert_eq!(pcalls.last().copied(), Some((big.len() as u64, big.len() as u64)));
+
+    cancel.store(true, Ordering::Relaxed);
+    assert!(fuck_core::read_entry_fast(&out, &big_name, None, &mut |_, _| {}, &cancel).unwrap().is_none());
+
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// FCM-Lite ("balanced") archive: parallel full read and prefix preview both go through the
+/// partial FCM-Lite decoder and agree with the original bytes.
+#[test]
+fn balanced_parallel_and_prefix() {
+    let d = tmp("balanced_fast");
+    let root = d.join("input");
+    fs::create_dir_all(&root).unwrap();
+    let data: Vec<u8> = b"context mixing test data, repeated words and numbers 1234567890\n".repeat(3000);
+    fs::write(root.join("mix.txt"), &data).unwrap();
+    let out = d.join("bal.fuck");
+    compress(&[root.clone()], &out, Some(Format::Fuck), None, Strategy::Balanced, None).unwrap();
+    let name = "input/mix.txt";
+
+    let cancel = AtomicBool::new(false);
+    let got = fuck_core::read_entry_fast(&out, name, None, &mut |_, _| {}, &cancel).unwrap().unwrap();
+    assert_eq!(got, data);
+
+    let mut rd = ArchiveReader::open(&out, None).unwrap();
+    let pr = rd.preview_entry_cb(name, 1000, &mut |_, _| true).unwrap().unwrap();
+    assert!(!pr.complete);
+    assert_eq!(pr.total_size, data.len() as u64);
+    assert_eq!(&pr.bytes[..], &data[..1000]);
     let _ = fs::remove_dir_all(&d);
 }

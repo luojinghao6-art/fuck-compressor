@@ -316,6 +316,31 @@ pub fn read_entry(archive_path: &Path, entry_path: &str, password: Option<&str>)
     }
 }
 
+/// Read one entry with all cores: payload segments they touch are decoded in parallel (lazy
+/// single-threaded decode of a 40+ MB entry takes minutes). `cb(done, total)` reports monotonic
+/// progress in original entry bytes. Returns `Ok(None)` when `cancel` is set.
+pub fn read_entry_fast(
+    archive_path: &Path,
+    entry_path: &str,
+    password: Option<&str>,
+    cb: &mut (dyn FnMut(u64, u64) + Send),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<Vec<u8>>, String> {
+    let head = read_head(archive_path, 512)?;
+    let fmt = detect_format(&head)?;
+    if password.is_some() && fmt != Format::Fuck {
+        return Err(format!("密码只支持 .fuck 格式（{} 格式不支持加密）", fmt.label()));
+    }
+    match fmt {
+        Format::Fuck => format::read_entry_parallel(archive_path, entry_path, password, cb, cancel),
+        _ => {
+            let bytes = read_entry(archive_path, entry_path, password)?;
+            cb(bytes.len() as u64, bytes.len() as u64);
+            Ok(Some(bytes))
+        }
+    }
+}
+
 enum ReaderInner {
     Fuck(FuckLazy),
     Zip { data: Vec<u8>, items: Vec<zip::ZipItem> },
@@ -469,6 +494,9 @@ impl FuckLazy {
             .ok_or_else(|| "fuck: decode cancelled".to_string())
     }
 
+    /// Read `size` bytes at `start` of the solid stream. `cb(done, total)` reports progress
+    /// across the whole requested range (monotonic; a multi-segment read no longer restarts
+    /// at 0 on every segment); returning `false` cancels and returns `Ok(None)`.
     fn read_range_cb(
         &mut self,
         start: u64,
@@ -478,8 +506,10 @@ impl FuckLazy {
         let end = start
             .checked_add(size)
             .ok_or_else(|| "fuck: entry offset overflow".to_string())?;
-        let mut out = Vec::with_capacity((size as usize).min(64 << 20));
+        let total = usize::try_from(size).map_err(|_| "fuck: entry too large".to_string())?;
+        let mut out = Vec::with_capacity(total.min(64 << 20));
         let mut pos = start;
+        let mut base = 0usize; // bytes of the requested range covered by finished segments
         while pos < end {
             let si = self
                 .seg_index_for(pos)
@@ -490,22 +520,52 @@ impl FuckLazy {
             let seg_end = seg_start + seg_raw;
             let take_end = end.min(seg_end);
             let len = (take_end - pos) as usize;
-            let Some(piece) = self.segment_slice_cb(si, off, len, cb)? else {
+            let piece = {
+                // The FCM decoders speak (produced_in_segment, target_in_segment); translate to
+                // (done_in_range, total_range) so the UI shows one monotonic progress bar.
+                let mut seg_cb = |produced: usize, _target: usize| {
+                    let in_seg = produced.saturating_sub(off).min(len);
+                    cb(base + in_seg, total)
+                };
+                self.segment_slice_cb(si, off, len, &mut seg_cb)?
+            };
+            let Some(piece) = piece else {
                 return Ok(None);
             };
             out.extend_from_slice(&piece);
             pos = take_end;
+            base += len;
+            // store / LZC / cached segments never hit the FCM callback: report completion here.
+            if !cb(base, total) {
+                return Ok(None);
+            }
         }
         Ok(Some(out))
     }
 
-    /// Estimated number of FCM-compressed bytes that still have to be decoded before this entry
-    /// can be read (0 for stored/LZC data or already-decoded segments).
+    /// Raw bytes the FCM decoders must still produce before the first `need` bytes of this
+    /// entry are available (0 for stored/LZC data or already-decoded segments). Also used as a
+    /// time proxy: one FCM core decodes roughly 0.3 MB/s on a laptop.
+    fn entry_decode_cost_prefix(&self, name: &str, need: u64) -> u64 {
+        self.entry_decode_cost_segments(name, need).0
+    }
+
+    /// Whole-entry estimate, see [`FuckLazy::entry_decode_cost_prefix`].
     fn entry_decode_cost(&self, name: &str) -> u64 {
-        let Some(e) = self.entries.iter().find(|e| e.path == name) else { return 0 };
-        let end = e.stream_offset.saturating_add(e.size);
+        let size = self.entries.iter().find(|e| e.path == name).map(|e| e.size).unwrap_or(0);
+        self.entry_decode_cost_prefix(name, size)
+    }
+
+    /// (total, largest single segment) of the FCM bytes that must be decoded before the first
+    /// `need` bytes of `name` are available. Decoding in parallel only pays off when the work
+    /// spans several segments: expected speedup ≈ total / largest.
+    fn entry_decode_cost_segments(&self, name: &str, need: u64) -> (u64, u64) {
+        let Some(e) = self.entries.iter().find(|e| e.path == name) else { return (0, 0) };
+        let total = e.size.min(need);
+        let end = e.stream_offset.saturating_add(total);
         let mut pos = e.stream_offset;
-        let mut cost = 0u64;
+        let mut sum = 0u64;
+        let mut max_seg = 0u64;
         while pos < end {
             let Some(si) = self.seg_index_for(pos) else { break };
             let seg = &self.segments[si];
@@ -513,18 +573,20 @@ impl FuckLazy {
             let seg_end = seg_start.saturating_add(seg.raw_len);
             let take_end = end.min(seg_end);
             if matches!(seg.codec, format::CODEC_FCM | format::CODEC_FCM_LITE) && self.decoded[si].is_none() {
-                let need = (take_end - seg_start) as usize;
+                let want = (take_end - seg_start) as usize;
                 let produced = match &self.active {
                     Some((a, pf)) if *a == si => pf.produced_len(),
                     _ => 0,
                 };
-                if need > produced {
-                    cost = cost.saturating_add((need - produced) as u64);
+                if want > produced {
+                    let c = (want - produced) as u64;
+                    sum = sum.saturating_add(c);
+                    max_seg = max_seg.max(c);
                 }
             }
             pos = take_end;
         }
-        cost
+        (sum, max_seg)
     }
 
     fn read_entry(&mut self, name: &str) -> Result<Vec<u8>, String> {
@@ -532,8 +594,8 @@ impl FuckLazy {
             .ok_or_else(|| "fuck: decode cancelled".to_string())
     }
 
-    /// Cancellable read. `cb(produced_in_current_segment, target_in_current_segment)` reports
-    /// decode progress for slow (FCM) segments; returning `false` aborts and returns `Ok(None)`.
+    /// Cancellable read. `cb(done_in_entry, entry_size)` reports monotonic progress across the
+    /// whole entry (no longer per segment); returning `false` aborts and returns `Ok(None)`.
     fn read_entry_cb(
         &mut self,
         name: &str,
@@ -551,23 +613,81 @@ impl FuckLazy {
         let Some(raw) = self.read_range_cb(e.stream_offset, e.size, cb)? else {
             return Ok(None);
         };
-        let data = if e.filter == bcj::FILTER_X86 {
-            let mut v = raw;
-            bcj::x86_backward(&mut v);
-            v
-        } else if e.filter == bcj::FILTER_NONE {
-            raw
-        } else {
-            return Err(format!("fuck: unknown filter {} for {}", e.filter, e.path));
-        };
-        if crc::crc32(&data) != e.crc32 {
-            return Err(format!("fuck: crc mismatch for {}", e.path));
-        }
-        if crc::sha256(&data) != e.sha256 {
-            return Err(format!("fuck: sha256 mismatch for {}", e.path));
-        }
-        Ok(Some(data))
+        finish_entry_verify(&e, raw).map(Some)
     }
+
+    /// Preview read: produce at most `max_bytes` of the entry, stopping the decode as soon as
+    /// the prefix is available (a huge text/binary file never waits for its tail). If the entry
+    /// fits in `max_bytes` the inverse filter + CRC32 + SHA-256 are verified (`complete = true`);
+    /// a truncated prefix is returned best-effort (`complete = false`).
+    fn preview_entry_cb(
+        &mut self,
+        name: &str,
+        max_bytes: usize,
+        cb: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<Option<PreviewRead>, String> {
+        let e = self
+            .entries
+            .iter()
+            .find(|e| e.path == name)
+            .cloned()
+            .ok_or_else(|| format!("entry not found: {}", name))?;
+        if e.is_dir {
+            return Err("entry is a directory".into());
+        }
+        if e.filter != bcj::FILTER_NONE && e.filter != bcj::FILTER_X86 {
+            return Err(format!("fuck: unknown filter {} for {}", e.filter, e.path));
+        }
+        let whole = e.size <= max_bytes as u64;
+        let want = if whole { e.size } else { max_bytes as u64 };
+        let total_size = e.size;
+        let Some(raw) = self.read_range_cb(e.stream_offset, want, cb)? else {
+            return Ok(None);
+        };
+        if whole {
+            let bytes = finish_entry_verify(&e, raw)?;
+            Ok(Some(PreviewRead { bytes, complete: true, total_size }))
+        } else {
+            // Best-effort inverse filter on the prefix (an x86 jump straddling the cut may be
+            // wrong; harmless for preview).
+            let bytes = if e.filter == bcj::FILTER_X86 {
+                let mut v = raw;
+                bcj::x86_backward(&mut v);
+                v
+            } else {
+                raw
+            };
+            Ok(Some(PreviewRead { bytes, complete: false, total_size }))
+        }
+    }
+}
+
+/// Result of a preview read: `bytes` may be only a prefix of the entry (`complete == false`);
+/// `total_size` is the real uncompressed entry size.
+pub struct PreviewRead {
+    pub bytes: Vec<u8>,
+    pub complete: bool,
+    pub total_size: u64,
+}
+
+/// Inverse per-file filter + CRC32 + SHA-256 verification shared by every full-entry reader.
+fn finish_entry_verify(e: &archive::Entry, raw: Vec<u8>) -> Result<Vec<u8>, String> {
+    let data = if e.filter == bcj::FILTER_X86 {
+        let mut v = raw;
+        bcj::x86_backward(&mut v);
+        v
+    } else if e.filter == bcj::FILTER_NONE {
+        raw
+    } else {
+        return Err(format!("fuck: unknown filter {} for {}", e.filter, e.path));
+    };
+    if crc::crc32(&data) != e.crc32 {
+        return Err(format!("fuck: crc mismatch for {}", e.path));
+    }
+    if crc::sha256(&data) != e.sha256 {
+        return Err(format!("fuck: sha256 mismatch for {}", e.path));
+    }
+    Ok(data)
 }
 
 /// An opened archive that reads entries lazily: for `.fuck` only the requested byte range is
@@ -634,8 +754,24 @@ impl ArchiveReader {
         }
     }
 
-    /// Cancellable read; `cb(produced_in_segment, target_in_segment)` reports progress for
-    /// slow FCM segments and cancels when it returns `false` (result is `Ok(None)`).
+    /// Raw FCM bytes that must still be decoded before the first `need` bytes of `name` are ready.
+    pub fn entry_decode_cost_prefix(&mut self, name: &str, need: u64) -> u64 {
+        match &self.inner {
+            ReaderInner::Fuck(lz) => lz.entry_decode_cost_prefix(name, need),
+            _ => 0,
+        }
+    }
+
+    /// (total, largest single segment) FCM decode cost for the first `need` bytes of `name`.
+    pub fn entry_decode_cost_segments(&mut self, name: &str, need: u64) -> (u64, u64) {
+        match &self.inner {
+            ReaderInner::Fuck(lz) => lz.entry_decode_cost_segments(name, need),
+            _ => (0, 0),
+        }
+    }
+
+    /// Cancellable read; `cb(done_in_entry, entry_size)` reports monotonic progress and cancels
+    /// when it returns `false` (result is `Ok(None)`).
     pub fn read_entry_cb(
         &mut self,
         name: &str,
@@ -646,5 +782,36 @@ impl ArchiveReader {
             ReaderInner::Zip { data, items } => zip::zip_entry_from(data, items, name).map(Some),
             ReaderInner::Tar { data } => tar::tar_read_entry_bytes(data, name).map(Some),
         }
+    }
+
+    /// Preview read; see [`FuckLazy::preview_entry_cb`]. zip/tar entries are already in memory,
+    /// so the whole entry is read and then cut to `max_bytes`.
+    pub fn preview_entry_cb(
+        &mut self,
+        name: &str,
+        max_bytes: usize,
+        cb: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<Option<PreviewRead>, String> {
+        match &mut self.inner {
+            ReaderInner::Fuck(lz) => lz.preview_entry_cb(name, max_bytes, cb),
+            ReaderInner::Zip { data, items } => {
+                let full = zip::zip_entry_from(data, items, name)?;
+                Ok(Some(truncate_preview(full, max_bytes)))
+            }
+            ReaderInner::Tar { data } => {
+                let full = tar::tar_read_entry_bytes(data, name)?;
+                Ok(Some(truncate_preview(full, max_bytes)))
+            }
+        }
+    }
+}
+
+fn truncate_preview(mut full: Vec<u8>, max_bytes: usize) -> PreviewRead {
+    let total_size = full.len() as u64;
+    if full.len() > max_bytes {
+        full.truncate(max_bytes);
+        PreviewRead { bytes: full, complete: false, total_size }
+    } else {
+        PreviewRead { bytes: full, complete: true, total_size }
     }
 }

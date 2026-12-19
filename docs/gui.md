@@ -64,3 +64,11 @@ RUSTUP_HOME=D:/rustup CARGO_HOME=D:/cargo cargo +stable-x86_64-pc-windows-gnu bu
 - **压缩进度 + 并行**：core `compress_cb` 回调（默认 64 KB 节流）驱动状态栏百分比进度条与 `STATE progress=done/total`；size 策略把可压段切成 4 MiB 子块最多 12 线程并行压缩、进度按原子计数上报（8 MB 文本 2×4 MiB：28s、9.41%，对比 1 MiB 分块 10s 但体积 10.72%，为体积优先保留 4 MiB）。LZC-1 探测决定是否跑 LZC-9 候选。
 - **解压并行**：`decompress_segmented` 各段并行解码（最多 8 线程，`thread::scope`），整包解压/解压到…时 16 MiB 的 FCM 段不再串行排队。
 - 已知限制：单个 FCM 段内部是串行算术编码，无法再拆分并行；旧包中段越大、深处文件首次预览越久。FCM 解码受 46 MB 随机访问表限制（小表实验约 2× 提速但压缩率下降 ~5%，为体积优先未换）。
+
+## 2026-12-19 大文件预览 / 打开修复（进度不再按段重置，前缀预览，并行单条目读取）
+- **问题**：预览或双击打开较大文件时，进度按 4 MiB 段来回重置（0→4MiB→0→4MiB），看起来像一直从头重复打开却打不开；单线程解码 46 MiB 条目要 ~2 分钟。
+- **进度全局化**：core `FuckLazy::read_range_cb` 把逐段的 `(produced, target)` 换算成整个读取范围的单调进度 `(done, total)`；`read_entry_cb` / `preview_entry_cb` 回调统一为「本条已解码 / 本条总字节」。预览面板文案改为「正在按需解码 NN% · X / Y …」并自动换行；状态栏打开/另存的百分比、速度、剩余时间不再倒退。
+- **前缀预览**：新增 `ArchiveReader::preview_entry_cb(name, max_bytes, cb)`（返回 `PreviewRead { bytes, complete, total_size }`）。文本/十六进制只解码前 256 KiB（`PREVIEW_PREFIX`），到了前缀就停，不再把整个大文件解出来；条目装得下 `max_bytes` 时照常校验滤波器 + CRC32 + SHA-256（`complete = true`），截断前缀不做校验（文本标「仅显示前 256 KB」，hex 显示「显示前 4096 / 总大小 字节」）。图片（png/jpg/gif/bmp/webp）仍需全量字节来解码。
+- **并行单条目读取**：core 新增 `format::read_entry_parallel` / `lib::read_entry_fast(path, name, pw, cb, cancel)`——把条目覆盖的各段用最多 8 线程并行解码（`PartialFcm::ensure_cb` 上报进度；每段只解到条目需要的 `hi` 字节为止），汇总整条单调进度，支持取消。GUI「用默认程序打开」「另存为」改用它（之前是单线程惰性 reader）。实测 46 MiB `rescene.exe`：~115s、进度 0→4MiB→0 循环 → **约 29s、进度 0→48,460,800 单调走完**（CLI 整包解压 26s）。
+- **预览选路**（`on_selection_changed`）：先用 `entry_decode_cost_segments(name, want) -> (总代价, 最大单段代价)` 看代价；非文本/图片的二进制且总代价 > 512 KiB 仍直接提示（文案中的秒数按 ~0.3 MB/s 单核估算，并说明「用默认程序打开」走并行）；总代价 > 2 MiB 且 总/最大单段 ≥ 1.5（并行确有收益）走 `read_entry_fast`，否则走共享惰性 reader 的 `preview_entry_cb`（前缀可缓存）。单个 FCM 段内部仍是串行算术编码，只能靠惰性 reader 缓存已解前缀。
+- **测试**：integration 新增 `preview_prefix_progress_and_parallel_read`（5+ MiB 多段 LZC 包：前缀不完整、进度单调、整条校验、并行一致 + 取消）与 `balanced_parallel_and_prefix`（FCM-Lite 段）；`cargo test -p fuck-core --release` 35 + 11 全过，`scripts/regression_v2.py`、`scripts/cross_check.py` 全过。GUI 实测：Rescene 包 `rescene.exe` open-default 29s 单调完成；荣源龙旧包 280 KB `TeX-MML-AM_CHTML.js` 选中 ~1.7s 出前 256 KB 文本；`bigsrc.fuck` 测试包 `big.txt`(10.7 MB) 预览 3s 内出截断文本、`pic.png`(1200×900) 图片预览 <0.4s、`big.bin`(6 MB 随机) `<0.4s` hex 4096/6291456。

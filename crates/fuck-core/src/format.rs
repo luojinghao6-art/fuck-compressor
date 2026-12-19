@@ -1359,6 +1359,215 @@ pub fn open_fuck_payload(
     Ok((entries, blob, segs))
 }
 
+/// Decode a segment into its raw bytes, at least `target` of them (FCM/FCM-Lite stop as soon
+/// as `target` bytes are produced; store/LZC always yield the whole segment). For FCM codecs
+/// `report(produced)` is called about every 8 KiB; returning `false` cancels → `Ok(None)`.
+fn decode_segment_cb(
+    blob: &[u8],
+    seg: &PayloadSegment,
+    target: usize,
+    report: &mut dyn FnMut(usize) -> bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let piece = &blob[seg.comp_off..seg.comp_off + seg.comp_len];
+    let raw_len = usize::try_from(seg.raw_len).map_err(|_| "fuck: segment too large".to_string())?;
+    if target > raw_len {
+        return Err("fuck: segment decode target out of range".into());
+    }
+    match seg.codec {
+        CODEC_STORE => {
+            if seg.comp_len != raw_len {
+                return Err("fuck: store segment length mismatch".into());
+            }
+            Ok(Some(piece.to_vec()))
+        }
+        CODEC_LZC => {
+            let d = lzc::decompress(piece, seg.raw_len)?;
+            if d.len() != raw_len {
+                return Err("fuck: segment raw length mismatch".into());
+            }
+            Ok(Some(d))
+        }
+        CODEC_FCM | CODEC_FCM_LITE => {
+            let mut cb = |produced: usize, _t: usize| report(produced);
+            let (ok, data) = if seg.codec == CODEC_FCM {
+                let mut pf = fcm::PartialFcm::new(piece)?;
+                let ok = pf.ensure_cb(target, &mut cb)?;
+                (ok, pf.into_data())
+            } else {
+                let mut pf = fcm_lite::PartialFcmLite::new(piece)?;
+                let ok = pf.ensure_cb(target, &mut cb)?;
+                (ok, pf.into_data())
+            };
+            if !ok {
+                return Ok(None);
+            }
+            if data.len() < target {
+                return Err("fuck: segment raw length mismatch".into());
+            }
+            Ok(Some(data))
+        }
+        other => Err(format!("fuck: unsupported segment codec {}", other)),
+    }
+}
+
+/// Read one entry with a worker pool: every payload segment the entry touches is decoded in
+/// parallel (FCM/FCM-Lite included) instead of one segment at a time on the calling thread.
+/// `cb(done, total)` reports monotonic progress in original entry bytes; setting `cancel`
+/// aborts the decode and returns `Ok(None)`.
+pub fn read_entry_parallel(
+    path: &Path,
+    entry_path: &str,
+    password: Option<&str>,
+    cb: &mut (dyn FnMut(u64, u64) + Send),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    let (entries, blob, segs) = open_fuck_payload(path, password)?;
+    let e = entries
+        .iter()
+        .find(|e| e.path == entry_path)
+        .cloned()
+        .ok_or_else(|| format!("entry not found: {}", entry_path))?;
+    if e.is_dir {
+        return Err("entry is a directory".into());
+    }
+    if e.filter != bcj::FILTER_NONE && e.filter != bcj::FILTER_X86 {
+        return Err(format!("fuck: unknown filter {} for {}", e.filter, e.path));
+    }
+    let start = e.stream_offset;
+    let end = start.checked_add(e.size).ok_or_else(|| "fuck: entry offset overflow".to_string())?;
+    let total_raw = segs
+        .iter()
+        .try_fold(0u64, |a, s| a.checked_add(s.raw_len))
+        .ok_or_else(|| "fuck: payload raw length overflow".to_string())?;
+    if end > total_raw {
+        return Err(format!("fuck: entry {} out of range", e.path));
+    }
+    // (segment index, lo, hi): the part [lo, hi) of each overlapping segment this entry needs.
+    let mut need: Vec<(usize, usize, usize)> = Vec::new();
+    let mut seg_start = 0u64;
+    for (si, s) in segs.iter().enumerate() {
+        let seg_end = seg_start.saturating_add(s.raw_len);
+        let a = start.max(seg_start);
+        let b = end.min(seg_end);
+        if a < b {
+            need.push((si, (a - seg_start) as usize, (b - seg_start) as usize));
+        }
+        seg_start = seg_end;
+    }
+    let results: Vec<std::sync::Mutex<Option<Vec<u8>>>> = need.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let next_k = AtomicUsize::new(0);
+    let done_bytes = AtomicU64::new(0);
+    let finished = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(false);
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(need.len().max(1));
+    cb(0, e.size);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(nthreads);
+        for _ in 0..nthreads {
+            handles.push(scope.spawn(|| loop {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let k = next_k.fetch_add(1, Ordering::Relaxed);
+                if k >= need.len() {
+                    break;
+                }
+                let (si, lo, hi) = need[k];
+                let overlap = (hi - lo) as u64;
+                let seg = &segs[si];
+                let mut last_done = 0u64;
+                let mut report = |produced: usize| -> bool {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    let cur = if hi > 0 { overlap * (produced as u64).min(hi as u64) / hi as u64 } else { overlap };
+                    if cur > last_done {
+                        done_bytes.fetch_add(cur - last_done, Ordering::Relaxed);
+                        last_done = cur;
+                    }
+                    true
+                };
+                // Only decode the part of the segment this entry actually needs (hi bytes from
+                // the segment start), not necessarily the whole segment.
+                match decode_segment_cb(&blob, seg, hi, &mut report) {
+                    Ok(Some(d)) => {
+                        if overlap > last_done {
+                            done_bytes.fetch_add(overlap - last_done, Ordering::Relaxed);
+                        }
+                        *results[k].lock().unwrap() = Some(d);
+                    }
+                    Ok(None) => {
+                        cancelled.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Err(err) => {
+                        let mut fe = first_err.lock().unwrap();
+                        if fe.is_none() {
+                            *fe = Some(err);
+                        }
+                        break;
+                    }
+                }
+            }));
+        }
+        // Progress reporter owns `cb`; workers only touch atomics.
+        let rep = scope.spawn(|| {
+            loop {
+                cb(done_bytes.load(Ordering::Relaxed).min(e.size), e.size);
+                if finished.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            cb(e.size, e.size);
+        });
+        for h in handles {
+            let _ = h.join();
+        }
+        finished.store(true, Ordering::Relaxed);
+        let _ = rep.join();
+    });
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    if cancelled.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity((e.size as usize).min(64 << 20));
+    for (k, &(_, lo, hi)) in need.iter().enumerate() {
+        let d = results[k]
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| "fuck: segment was not decoded".to_string())?;
+        out.extend_from_slice(&d[lo..hi]);
+    }
+    if out.len() as u64 != e.size {
+        return Err("fuck: entry size mismatch".into());
+    }
+    let data = if e.filter == bcj::FILTER_X86 {
+        let mut v = out;
+        bcj::x86_backward(&mut v);
+        v
+    } else {
+        out
+    };
+    if crc32(&data) != e.crc32 {
+        return Err(format!("fuck: crc mismatch for {}", e.path));
+    }
+    if sha256(&data) != e.sha256 {
+        return Err(format!("fuck: sha256 mismatch for {}", e.path));
+    }
+    Ok(Some(data))
+}
+
 /// Read one entry out of an already-decoded index + solid stream (inverse filter applied, CRC/SHA verified).
 pub fn entry_from_solid(entries: &[Entry], solid: &[u8], entry_path: &str) -> Result<Vec<u8>, String> {
     let e = entries
