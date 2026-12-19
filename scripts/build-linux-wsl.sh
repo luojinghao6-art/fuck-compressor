@@ -41,7 +41,7 @@ rustc --version
 echo "== 3/6 sync sources -> $WORK =="
 mkdir -p "$WORK"
 cd "$SRC_WIN"
-tar --exclude=./target --exclude=./.git --exclude='*.fuck' --exclude=./_tmp --exclude=./_qa --exclude=./dist-linux -cf - . | tar -C "$WORK" -xf -
+tar --exclude=./target --exclude=./.git --exclude='*.fuck' --exclude=./_tmp --exclude=./_qa --exclude=./dist-linux --exclude=./dist-win -cf - . | tar -C "$WORK" -xf -
 
 echo "== 4/6 build glibc (fuck + fuck-gui) =="
 cd "$WORK"
@@ -56,5 +56,11 @@ mkdir -p "$DIST_WIN"
 cp "$WORK/target/release/fuck" "$DIST_WIN/fuck"
 cp "$WORK/target/release/fuck-gui" "$DIST_WIN/fuck-gui"
 cp "$WORK/target/x86_64-unknown-linux-musl/release/fuck" "$DIST_WIN/fuck-static"
-cd "$DIST_WIN" && sha256sum fuck fuck-gui fuck-static > SHA256SUMS.txt && cat SHA256SUMS.txt
+# 保留已打好的 deb/tar.gz 哈希（build-linux-deb.sh 生成的），只重算存在的前 3/5 项
+cd "$DIST_WIN" && {
+  sha256sum fuck fuck-gui fuck-static
+  for f in fuck-compressor_*_amd64.deb fuck-compressor-*-linux-x86_64.tar.gz; do
+    if [ -f "$f" ]; then sha256sum "$f"; fi
+  done
+} > SHA256SUMS.txt && cat SHA256SUMS.txt
 echo "done: $DIST_WIN"

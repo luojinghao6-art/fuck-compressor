@@ -27,7 +27,8 @@ UninstallDisplayName={#MyAppName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-VersionInfoVersion={#MyAppVersion}.0.0
+ChangesAssociations=yes
+VersionInfoVersion=0.4.0.0
 VersionInfoDescription={#MyAppName} 安装程序
 VersionInfoProductName={#MyAppName}
 
@@ -47,16 +48,16 @@ Source: "{#RepoRoot}\README.md"; DestDir: "{app}"; DestName: "README.md"; Flags:
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\fuck.ico"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\fuck.ico"; Tasks: desktopicon
-Name: "{group}\Fuck压缩 命令行"; Filename: "{app}\fuck.exe"; IconFilename: "{app}\fuck.ico"
+Name: "{group}\Fuck压缩 命令行"; Filename: "{cmd}"; Parameters: "/k ""{app}\fuck.exe"" --help"; WorkingDir: "{app}"; IconFilename: "{app}\fuck.ico"; Comment: "在命令行窗口里使用 fuck.exe（/k 保持窗口不关闭）"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Registry]
 ; 管理员安装（默认）写 HKCR；按用户安装（/CURRENTUSER 或取消 UAC 提权）写 HKCU\Software\Classes
-Root: HKCR; Subkey: ".fuck"; ValueType: string; ValueName: ""; ValueData: "FuckArchive"; Flags: uninsdeletevalue; Tasks: fileassoc; Check: IsAdminInstallMode
+Root: HKCR; Subkey: ".fuck"; ValueType: string; ValueName: ""; ValueData: "FuckArchive"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: fileassoc; Check: IsAdminInstallMode
 Root: HKCR; Subkey: "FuckArchive"; ValueType: string; ValueName: ""; ValueData: "Fuck压缩归档"; Flags: uninsdeletekey; Tasks: fileassoc; Check: IsAdminInstallMode
 Root: HKCR; Subkey: "FuckArchive\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\fuck.ico,0"; Tasks: fileassoc; Check: IsAdminInstallMode
 Root: HKCR; Subkey: "FuckArchive\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: fileassoc; Check: IsAdminInstallMode
-Root: HKCU; Subkey: "Software\Classes\.fuck"; ValueType: string; ValueName: ""; ValueData: "FuckArchive"; Flags: uninsdeletevalue; Tasks: fileassoc; Check: not IsAdminInstallMode
+Root: HKCU; Subkey: "Software\Classes\.fuck"; ValueType: string; ValueName: ""; ValueData: "FuckArchive"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: fileassoc; Check: not IsAdminInstallMode
 Root: HKCU; Subkey: "Software\Classes\FuckArchive"; ValueType: string; ValueName: ""; ValueData: "Fuck压缩归档"; Flags: uninsdeletekey; Tasks: fileassoc; Check: not IsAdminInstallMode
 Root: HKCU; Subkey: "Software\Classes\FuckArchive\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\fuck.ico,0"; Tasks: fileassoc; Check: not IsAdminInstallMode
 Root: HKCU; Subkey: "Software\Classes\FuckArchive\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: fileassoc; Check: not IsAdminInstallMode

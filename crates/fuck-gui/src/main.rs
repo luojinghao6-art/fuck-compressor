@@ -253,7 +253,7 @@ impl FuckApp {
         }
         if let Some(arg) = std::env::args_os().nth(1) {
             let p = PathBuf::from(arg);
-            if p.is_file() && looks_like_archive(&p) {
+            if p.is_file() && (looks_like_archive(&p) || has_archive_ext(&p)) {
                 app.begin_open(&cc.egui_ctx, p, None);
             } else if p.exists() {
                 // right-click "compress with Fuck压缩": file or folder -> open compress dialog directly
@@ -1111,7 +1111,7 @@ impl eframe::App for FuckApp {
                                 )
                                 .clicked()
                             {
-                                open_dir_in_file_manager(&dir);
+                                let _ = open_dir_in_file_manager(&dir);
                                 open_dir_clicked = true;
                             }
                         }
@@ -1303,9 +1303,10 @@ impl eframe::App for FuckApp {
                     }
                 }
                 MenuAct::OpenFolder => {
-                    if let Some(a) = &self.archive {
-                        if let Some(dir) = a.path.parent() {
-                            open_dir_in_file_manager(dir);
+                    let dir = self.archive.as_ref().and_then(|a| a.path.parent().map(|p| p.to_path_buf()));
+                    if let Some(dir) = dir {
+                        if let Err(e) = open_dir_in_file_manager(&dir) {
+                            self.status = format!("无法打开文件夹：{}", e);
                         }
                     }
                 }
@@ -1815,13 +1816,17 @@ impl FuckApp {
                 std::fs::write(&dest, &bytes).map_err(|e| format!("无法写入临时文件：{}", e))?;
                 if do_launch {
                     match kind {
-                        LaunchKind::Default => shell_open_default(&dest),
-                        LaunchKind::OpenAs => shell_open_as(&dest),
+                        LaunchKind::Default => shell_open_default(&dest)?,
+                        LaunchKind::OpenAs => shell_open_as(&dest)?,
                     }
                 }
                 let msg = match kind {
                     LaunchKind::Default => format!("已用系统默认程序打开：{}", short),
+                    #[cfg(windows)]
                     LaunchKind::OpenAs => format!("已打开「打开方式」对话框：{}", short),
+                    // Linux has no system "Open with…" dialog: OpenAs == default handler.
+                    #[cfg(not(windows))]
+                    LaunchKind::OpenAs => format!("已用系统默认程序打开：{}", short),
                 };
                 Ok((msg, dest.to_string_lossy().to_string()))
             })();
@@ -2438,7 +2443,7 @@ fn entry_temp_path(a: &ArchiveView, entry_name: &str) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn shell_open_default(path: &Path) {
+fn shell_open_default(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "shell32")]
     extern "system" {
@@ -2454,7 +2459,7 @@ fn shell_open_default(path: &Path) {
     let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
     let op = wide(std::ffi::OsStr::new("open"));
     let file = wide(path.as_os_str());
-    unsafe {
+    let r = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             op.as_ptr(),
@@ -2462,40 +2467,59 @@ fn shell_open_default(path: &Path) {
             std::ptr::null(),
             std::ptr::null(),
             1,
-        );
+        )
+    } as isize;
+    if r > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW 失败（错误码 {}），文件已提取到 {}", r, path.display()))
     }
 }
 
 #[cfg(not(windows))]
-fn shell_open_default(path: &Path) {
+fn shell_open_default(path: &Path) -> Result<(), String> {
     // xdg-open is the freedesktop equivalent of ShellExecute("open").
-    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法启动 xdg-open（需要 xdg-utils）：{}；文件已提取到 {}", e, path.display()))
 }
 
 #[cfg(windows)]
-fn shell_open_as(path: &Path) {
-    let _ = std::process::Command::new("rundll32.exe")
+fn shell_open_as(path: &Path) -> Result<(), String> {
+    std::process::Command::new("rundll32.exe")
         .arg("shell32.dll,OpenAs_RunDLL")
         .arg(path)
-        .spawn();
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("无法启动「打开方式」对话框：{}；文件已提取到 {}", e, path.display()))
 }
 
 /// On Linux there is no built-in "Open with…" dialog; hand the file to the desktop's default
 /// handler (xdg-open).
 #[cfg(not(windows))]
-fn shell_open_as(path: &Path) {
-    shell_open_default(path);
+fn shell_open_as(path: &Path) -> Result<(), String> {
+    shell_open_default(path)
 }
 
 /// Reveal a folder in the system file manager (Explorer / xdg-open).
-fn open_dir_in_file_manager(dir: &Path) {
+fn open_dir_in_file_manager(dir: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        std::process::Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法启动资源管理器：{}", e))
     }
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法启动 xdg-open（需要 xdg-utils）：{}", e))
     }
 }
 
@@ -3772,6 +3796,16 @@ fn type_name(name: &str) -> String {
     }
 }
 
+/// Extensions that should be treated as archives even when the header sniff fails (so that a
+/// corrupt/truncated .fuck given on the command line shows "cannot open" instead of opening
+/// the compress dialog).
+fn has_archive_ext(p: &Path) -> bool {
+    match p.extension().map(|e| e.to_string_lossy().to_lowercase()) {
+        Some(ext) => matches!(ext.as_str(), "fuck" | "zip" | "tar" | "tgz" | "gz"),
+        None => false,
+    }
+}
+
 /// Window/taskbar icon: the same hand-drawn mark used for the .ico / Linux hicolor icons.
 fn load_window_icon() -> Option<Arc<egui::IconData>> {
     let bytes = include_bytes!("../../../assets/icon/fuck_256.png");
@@ -3782,11 +3816,33 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result {
+    // --version / --help: answer on stdout and exit without creating a window. Errors are
+    // ignored on purpose (a Windows GUI-subsystem exe may have no console attached).
+    if let Some(arg) = std::env::args_os().nth(1) {
+        let a = arg.to_string_lossy();
+        use std::io::Write as _;
+        let mut out = std::io::stdout();
+        match a.as_ref() {
+            "--version" | "-V" => {
+                let _ = writeln!(out, "fuck-gui {} (Fuck压缩 GUI)", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "--help" | "-h" => {
+                let _ = writeln!(
+                    out,
+                    "Fuck压缩 GUI\n\n用法: fuck-gui [压缩包 | 要压缩的文件/文件夹]\n  不带参数：启动图形界面\n  带归档路径：直接打开该归档\n  带普通文件/文件夹：打开压缩对话框\n  --version / -V   显示版本号\n  --help / -h      显示本帮助"
+                );
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+    }
     let auto = std::env::var_os("FUCK_GUI_CTL").map(|v| !v.is_empty()).unwrap_or(false);
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1040.0, 700.0])
         .with_min_inner_size([880.0, 560.0])
         .with_title("Fuck压缩")
+        .with_app_id("fuck-gui")
         .with_active(!auto);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);

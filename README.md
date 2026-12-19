@@ -1,6 +1,21 @@
-# Fuck压缩 (fuck) v0.4.0 — Windows 版（CLI + GUI）
+# Fuck压缩 (fuck) v0.4.0 — Windows / Linux 版（CLI + GUI）
 
 Rust 自研压缩引擎 + `.fuck` 原生容器 + zip / tar / tar.gz 兼容读写。
+
+## 安装与使用（最终用户）
+
+**Windows（x64，Windows 10/11）**
+1. 双击 `Fuck压缩-Setup-0.4.0.exe` → UAC 选「是」（管理员装到 `C:\Program Files\Fuck压缩`；取消提权则按当前用户装到用户程序目录）。可选勾选「创建桌面快捷方式」「把 .fuck 归档关联到 Fuck压缩」（默认勾选）；开始菜单建「Fuck压缩」「Fuck压缩 命令行」「卸载 Fuck压缩」。
+2. 启动：桌面/开始菜单「Fuck压缩」；「Fuck压缩 命令行」打开命令行窗口并停住（`fuck.exe` 在安装目录里，没有加 PATH）。双击 `.fuck` 文件会用 GUI 打开。
+3. 卸载：设置 → 应用 → Fuck压缩 → 卸载（或开始菜单「卸载 Fuck压缩」），会清掉快捷方式和 `.fuck` 关联。
+4. 静默安装（脚本/批量）：`Fuck压缩-Setup-0.4.0.exe /VERYSILENT /CURRENTUSER /DIR="D:\Apps\Fuck"`，`/TASKS=""` 表示不建快捷方式也不建关联。
+5. 安装包没有代码签名，SmartScreen 可能提示“Windows 已保护你的电脑”→ 更多信息 → 仍要运行。
+
+**Linux（x86_64，glibc ≥ 2.35，如 Ubuntu 22.04+/Debian 12+/Fedora 35+）**
+1. `.deb`：`sudo apt install ./fuck-compressor_0.4.0_amd64.deb`（或 `sudo dpkg -i fuck-compressor_0.4.0_amd64.deb`）。装完应用菜单出现「Fuck压缩」；命令行有 `fuck`（CLI）、`fuck-gui`（GUI）、`fuck-static`（零依赖静态 CLI）；`.fuck` 关联到 GUI。
+2. 便携包：`tar xzf fuck-compressor-0.4.0-linux-x86_64.tar.gz && cd fuck-compressor-0.4.0-linux-x86_64 && ./install.sh --user`（装到 `~/.local`）或 `sudo ./install.sh`（装到 `/usr/local`）。
+3. 卸载：`sudo apt remove fuck-compressor`；便携包没有卸载脚本，删掉对应前缀下的 `bin/{fuck,fuck-gui,fuck-static}` 与 `share/{applications/fuck-gui.desktop, mime/packages/fuck-compressor.xml, icons/hicolor/*/apps/fuck.png, pixmaps/fuck.png}` 即可。
+4. 中文界面需要系统有 CJK 字体（建议 `fonts-wqy-microhei` 或 `fonts-noto-cjk`）；文件对话框需要桌面自带的 `xdg-desktop-portal`。
 
 ## 自研组件（非套壳）
 
@@ -72,10 +87,10 @@ fuck --version | -V | -h | --help
 - 详细数据与说明：`docs/v2-fcm-benchmark.md`、`docs/v3-binary-benchmark.md`、`docs/qa-report-round2-2026-12-18.md`。
 
 ## 图标与安装包（2026-12-19）
-统一图标取自手绘原图 `assets/icon-src.jpg`（`scripts/make_icon.py` → `assets/icon/fuck_{16..1024}.png` + `fuck.ico`，暖白圆角底板 + 墨迹）：已嵌入 `fuck-gui.exe`/`fuck.exe`（图标 + 版本资源，`build.rs` + `winresource`）、GUI 窗口图标（两平台）、Linux .desktop/hicolor 图标。安装包：Windows `dist-win\Fuck压缩-Setup-0.4.0.exe`（Inno Setup 7，`installer/windows/fuck.iss`；快捷方式 + `.fuck` 关联 + 卸载）；Linux `dist-linux/fuck-compressor_0.4.0_amd64.deb` 与 `fuck-compressor-0.4.0-linux-x86_64.tar.gz`（`scripts/build-linux-deb.sh`；desktop 条目 + `application/x-fuck-archive` MIME + hicolor 图标 + install.sh）。构建/验收细节见 `docs/packaging.md`。
+统一图标取自手绘原图 `assets/icon-src.jpg`（`scripts/make_icon.py` → `assets/icon/fuck_{16..1024}.png` + `fuck.ico`，暖白圆角底板 + 墨迹；ICO 16–128 用 BMP 帧、256 用 PNG 帧）：已嵌入 `fuck-gui.exe`/`fuck.exe`（图标 + 版本资源，`build.rs` + `winresource`）、GUI 窗口图标（两平台，`with_icon` + `with_app_id("fuck-gui")`）、Linux .desktop/hicolor 图标。安装包：Windows `dist-win\Fuck压缩-Setup-0.4.0.exe`（Inno Setup 7，`installer/windows/fuck.iss`；快捷方式 + `.fuck` 关联 + 卸载）；Linux `dist-linux/fuck-compressor_0.4.0_amd64.deb` 与 `fuck-compressor-0.4.0-linux-x86_64.tar.gz`（`scripts/build-linux-deb.sh`；desktop 条目 + `application/x-fuck-archive` MIME + hicolor 图标 + install.sh）。构建/验收细节见 `docs/packaging.md`。
 
 ## Linux 端（`dist-linux/`，2026-12-19）
-同一套源码迁出 CLI + GUI：`fuck`（CLI，glibc≥2.34）、`fuck-gui`（eframe glow，X11+Wayland 运行时 dlopen）、`fuck-static`（musl 全静态 CLI，零依赖；静态 musl 的 GUI 无法 dlopen X11 故不发）。运行时依赖、迁移改动、验证记录见 `docs/linux.md`；WSL 一键构建脚本 `scripts/build-linux-wsl.sh`（Ubuntu 24.04，产物拷回 `dist-linux/` + `SHA256SUMS.txt`，该目录 gitignore）。已在 WSL Ubuntu 24.04 上跑通 core 测试 35+13、CLI 全格式/加密/中文文件名、GUI 在 Xvfb+llvmpipe 下的自动驱动（打开/预览/截图/压缩对话框/加密包/open-default 提取）。
+同一套源码迁出 CLI + GUI：`fuck`（CLI，glibc≥2.34）、`fuck-gui`（eframe glow，X11+Wayland 运行时 dlopen，glibc≥2.35）、`fuck-static`（musl 全静态 CLI，零依赖；静态 musl 的 GUI 无法 dlopen X11 故不发）。运行时依赖、迁移改动、验证记录见 `docs/linux.md`；WSL 一键构建脚本 `scripts/build-linux-wsl.sh`（Ubuntu 24.04，产物拷回 `dist-linux/` + `SHA256SUMS.txt`，该目录 gitignore）。已在 WSL Ubuntu 24.04 上跑通 core 测试 35+13、CLI 全格式/加密/中文文件名、GUI 在 Xvfb+llvmpipe 下的自动驱动（打开/预览/截图/压缩对话框/加密包/open-default 提取）。
 
 ## 构建（Windows MinGW；本机 MSVC 链接器不可用）
 
@@ -106,13 +121,14 @@ python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 - 分段按文件边界（顺序为按扩展名排序后的固实流）：一个文件内部若前半随机后半文本仍是同一段；不可压数据是独立文件时才单独 store。
 - 单文件 >16MiB 会被切成 16MiB 段，段间上下文丢失使 fast/lzc 输出回退约 4%（FCM 约 -1%）；交替小文件段间上下文丢失，20 段 FCM 文本比单段大 ~30%。
 - BCJ 对所有原生 x86/x64 PE/ELF 生效，跳过 .NET IL-only 程序集；对个别 DLL 仍有 ±1% 的小幅负收益。
-- zip 不支持 zip64 / 加密 / 非 store-deflate 方法；tar.gz 仅 ustar 写（读支持 PAX path / GNU 长名）。
+- zip 不支持 zip64 / 加密 / 非 store-deflate 方法；tar/tar.gz 写端 ustar，路径放不下时（单段 >100 字节或总长 >255 字节）自动改用 GNU LongLink (`././@LongLink`)，读端支持 ustar / PAX path / GNU 长名。
 - 加密仅 .fuck 密码模式；X25519 公钥模式未做。
-- 可移植性（Linux/Android/iOS 迁移前要改）：Windows 本地时区 FFI、路径碰撞检查硬编码 `\`、FCM 固定 46MB 表不适合低内存手机、32 位截断点、非 UTF-8 文件名。
+- 可移植性：Linux x86_64 已迁（早先列的 Windows 时区 FFI / 硬编码 `\` 已处理）；剩余是 Android/iOS/ARM64 与 32 位（`local_time_r` 的 time_t、FCM 固定 46MB 表不适合低内存手机、非 UTF-8 文件名、解压路径校验仍沿用 Windows 严格规则）。
 - 部分底层错误信息仍为英文。
 - v0.1.0 / v0.2.x 旧 `.fuck` 存档均不兼容。
 
 ## 变更记录
+- v0.4.0（第 6 轮 QA 修复，2026-12-19）：修 20 agent 报的问题：`.deb` 依赖改 `libc6 (>= 2.35)`（fuck-gui 强引用 `hypotf@GLIBC_2.35`）；tar.gz 的 `install.sh` 改纯 shell 生成 desktop（不再 sed，含 `& # 空格` 的 HOME 安全）、安装 MIME xml 并刷新缓存、未知参数报错退出；deb 加 `copyright`/`changelog.Debian.gz`/`md5sums`、Maintainer 换有效邮箱、`umask 022`、`SOURCE_DATE_EPOCH` + tar `--sort/--mtime/--owner=0` 可复现、Recommends/Depends 重整；`build-linux-wsl.sh` 重跑不再把 SHA256SUMS 覆写成 3 项、排除 `dist-win/`；`fuck.ico` 16–128 改 BMP DIB 帧（256 仍 PNG，修 .NET `System.Drawing.Icon` 读崩）、母版直接缩、圆角抗锯齿、空图保护；Wayland 设 `with_app_id("fuck-gui")`；`fuck-gui --version/--help` 不再开窗；坏 `.fuck` 命令行参数报“打不开”而不是弹压缩框；`xdg-open`/`rundll32`/`explorer` 启动失败如实报错、Linux 不谎称「打开方式对话框」；tar 写出补 GNU LongLink（>100B 文件名/>255B 路径不再报 path too long）；`localtime_r` time_t 按指针宽度；`build.rs` 改查 `CARGO_CFG_TARGET_OS`（交叉编译也正确）；Inno：`VersionInfoVersion=0.4.0.0`、`ChangesAssociations=yes`、`.fuck` 空键清理、命令行快捷方式改 `cmd /k`；README 补最终用户安装/启动/卸载说明，`docs/linux.md` 过时句清理。详见 `docs/qa-report-round6-2026-12-19.md`。
 - v0.4.0（图标 + 安装包，2026-12-19）：统一手绘图标（`scripts/make_icon.py` → `assets/icon/`）；Windows exe 嵌入图标与版本资源（`build.rs` + `winresource`，GUI/CLI 都做）；GUI 窗口图标 `with_icon`；Inno Setup 7 安装包（`installer/windows/fuck.iss` → `dist-win/Fuck压缩-Setup-0.4.0.exe`，快捷方式、`.fuck` 关联按用户/管理员双写、卸载）；Linux `.deb` + 便携 tar.gz（`installer/linux/*`、`scripts/build-linux-deb.sh`：desktop 条目、MIME、hicolor/pixmaps 图标、postinst 缓存刷新、install.sh）。详见 `docs/packaging.md`。
 - v0.4.0（Linux 端，2026-12-19）：代码迁移到 Linux（CLI + GUI）：eframe 启用 `x11`/`wayland` feature；core `zip.rs` 本地时区 unix 实现（`localtime_r`）；GUI `xdg-open` 打开文件/文件夹、`打开方式…` 降级为默认程序、Linux CJK 字体候选（Noto CJK / wqy-microhei / wqy-zenhei / DroidSansFallback / uming）、`normalize_path` POSIX 大小写敏感；`windows_subsystem` 属性加 `target_os="windows"` 条件。产物在 `dist-linux/`（见 `docs/linux.md`）。
 - v0.4.0（第 5 轮 QA 修复，2026-12-19）：修加密包 payload >1 MiB 时并行解密密文偏移错误（漏算每块 16B AEAD tag，3c50424 引入，CLI/GUI 全部路径报 decrypt failed）；4 字节 `FUCK` 头 panic；最小化窗口截图崩溃（改记 `SHOT_ERR`）；改名/无扩展名大图预览被 256 KiB 前缀截断报错（改为补读全量）；`looks_like_image` 收紧 BMP 魔数；深段条目进度停在 0%（按比例折算）；切到目录/TooBig 取消旧预览；打开/另存为前先取消预览避免双重并行解码；并行读取校验 FCM 流头 `raw_len`、限制未信任内存预留、出错即停其余 worker、不再上报假 100%；GBK 截断修补；`.ico` 归为二进制；Note 秒数按 codec 加权；自动驱动 busy 返回 `ERR busy`。测试 35 + 13 全过；详见 `docs/qa-report-round5-2026-12-19.md`。

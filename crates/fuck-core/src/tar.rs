@@ -28,7 +28,10 @@ fn parse_octal(field: &[u8]) -> Result<u64, String> {
     u64::from_str_radix(s, 8).map_err(|_| format!("tar: bad octal field {:?}", s))
 }
 
-fn build_header(name: &str, size: u64, mtime: u64, is_dir: bool) -> Result<[u8; 512], String> {
+/// Build one tar header. If the path does not fit ustar (name <=100, or prefix <=155 + name
+/// <=100), the second element of the result carries the full path for a GNU `L` (LongLink)
+/// entry that must be written right before this header (which then holds a truncated name).
+fn build_header(name: &str, size: u64, mtime: u64, is_dir: bool) -> Result<([u8; 512], Option<Vec<u8>>), String> {
     let mut h = [0u8; 512];
     let name = if is_dir && !name.ends_with('/') {
         format!("{}/", name)
@@ -36,6 +39,7 @@ fn build_header(name: &str, size: u64, mtime: u64, is_dir: bool) -> Result<[u8; 
         name.to_string()
     };
     let nb = name.as_bytes();
+    let mut long: Option<Vec<u8>> = None;
     if nb.len() <= 100 {
         h[..nb.len()].copy_from_slice(nb);
     } else {
@@ -51,10 +55,16 @@ fn build_header(name: &str, size: u64, mtime: u64, is_dir: bool) -> Result<[u8; 
                 }
             }
         }
-        let i = split.ok_or_else(|| format!("tar: path too long: {}", name))?;
-        h[345..345 + i].copy_from_slice(&nb[..i]);
-        let tail = &nb[i + 1..];
-        h[..tail.len()].copy_from_slice(tail);
+        if let Some(i) = split {
+            h[345..345 + i].copy_from_slice(&nb[..i]);
+            let tail = &nb[i + 1..];
+            h[..tail.len()].copy_from_slice(tail);
+        } else {
+            // Too long for ustar (component >100 bytes or total >255): GNU LongLink.
+            let cut = nb.len().min(100);
+            h[..cut].copy_from_slice(&nb[..cut]);
+            long = Some(nb.to_vec());
+        }
     }
     put_octal(&mut h[100..108], if is_dir { 0o755 } else { 0o644 });
     put_octal(&mut h[108..116], 0);
@@ -68,17 +78,53 @@ fn build_header(name: &str, size: u64, mtime: u64, is_dir: bool) -> Result<[u8; 
     let sum: u32 = h.iter().map(|&b| b as u32).sum();
     let chk = format!("{:06o}\0 ", sum);
     h[148..156].copy_from_slice(chk.as_bytes());
-    Ok(h)
+    Ok((h, long))
+}
+
+/// GNU `././@LongLink` (typeflag 'L') header whose data is the real NUL-terminated path.
+fn build_longlink_header(path_len_with_nul: u64) -> [u8; 512] {
+    let mut h = [0u8; 512];
+    let name = b"././@LongLink";
+    h[..name.len()].copy_from_slice(name);
+    put_octal(&mut h[100..108], 0o644);
+    put_octal(&mut h[108..116], 0);
+    put_octal(&mut h[116..124], 0);
+    put_octal(&mut h[124..136], path_len_with_nul);
+    put_octal(&mut h[136..148], 0);
+    h[148..156].fill(b' ');
+    h[156] = b'L';
+    h[257..263].copy_from_slice(b"ustar ");
+    h[263..265].copy_from_slice(b" \0");
+    let sum: u32 = h.iter().map(|&b| b as u32).sum();
+    let chk = format!("{:06o}\0 ", sum);
+    h[148..156].copy_from_slice(chk.as_bytes());
+    h
+}
+
+fn push_longlink(out: &mut Vec<u8>, path: &[u8]) {
+    let n = path.len() + 1; // + NUL terminator
+    let lh = build_longlink_header(n as u64);
+    out.extend_from_slice(&lh);
+    out.extend_from_slice(path);
+    out.push(0);
+    let pad = (512 - (n % 512)) % 512;
+    out.extend(std::iter::repeat(0u8).take(pad));
 }
 
 pub fn tar_create_bytes(entries: &[Entry]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     for e in entries {
         if e.is_dir {
-            let h = build_header(&e.path, 0, e.mtime, true)?;
+            let (h, long) = build_header(&e.path, 0, e.mtime, true)?;
+            if let Some(p) = long {
+                push_longlink(&mut out, &p);
+            }
             out.extend_from_slice(&h);
         } else {
-            let h = build_header(&e.path, e.data.len() as u64, e.mtime, false)?;
+            let (h, long) = build_header(&e.path, e.data.len() as u64, e.mtime, false)?;
+            if let Some(p) = long {
+                push_longlink(&mut out, &p);
+            }
             out.extend_from_slice(&h);
             out.extend_from_slice(&e.data);
             let pad = (512 - (e.data.len() % 512)) % 512;
@@ -318,6 +364,34 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, deep);
         assert_eq!(items[0].data, b"abc");
+    }
+
+    #[test]
+    fn gnu_longname_roundtrip() {
+        // a single component longer than 100 bytes, and a total path longer than 255 bytes
+        let flat = format!("{}.txt", "长".repeat(40)); // >100 bytes as UTF-8
+        let deep = format!("{}/{}/{}/{}", "d".repeat(90), "e".repeat(90), "f".repeat(90), "file.txt");
+        assert!(flat.len() > 100);
+        assert!(deep.len() > 255);
+        let mk = |path: &str, data: &[u8]| Entry {
+            path: path.to_string(),
+            is_dir: false,
+            mtime: 7,
+            size: data.len() as u64,
+            crc32: 0,
+            sha256: [0; 32],
+            stream_offset: 0,
+            filter: 0,
+            data: data.to_vec(),
+        };
+        let entries = vec![mk(&flat, b"hello"), mk(&deep, b"world!")];
+        let bytes = tar_create_bytes(&entries).unwrap();
+        let items = parse_tar(&bytes).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, flat);
+        assert_eq!(items[0].data, b"hello");
+        assert_eq!(items[1].name, deep);
+        assert_eq!(items[1].data, b"world!");
     }
 }
 
