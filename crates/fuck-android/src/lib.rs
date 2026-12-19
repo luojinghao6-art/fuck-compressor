@@ -12,7 +12,6 @@ use jni::JNIEnv;
 use fuck_core::{ArchiveReader, Format, Strategy};
 
 struct Session {
-    path: PathBuf,
     reader: ArchiveReader,
 }
 
@@ -99,7 +98,7 @@ pub extern "system" fn Java_com_fuck_compressor_Native_nativeOpen<'local>(
     };
     {
         let mut g = SESSION.lock().unwrap();
-        *g = Some(Session { path: p, reader });
+        *g = Some(Session { reader });
     }
     let mut out = String::with_capacity(256 + items.len() * 96);
     out.push_str(&format!("{{\"format\":\"{}\",\"items\":[", json_escape(fmt.label())));
@@ -234,12 +233,17 @@ pub extern "system" fn Java_com_fuck_compressor_Native_nativeCompress<'local>(
         last = Instant::now();
         if let (Some(vm), Some(cb)) = (vm.as_ref(), cb_ref.as_ref()) {
             if let Ok(mut e2) = vm.attach_current_thread() {
-                let _ = e2.call_method(
+                let r = e2.call_method(
                     cb,
                     "onProgress",
                     "(JJ)V",
                     &[JValue::Long(done as i64), JValue::Long(total as i64)],
                 );
+                // Never leave a pending Java exception on this thread: later JNI calls and
+                // DetachCurrentThread are undefined while one is pending.
+                if r.is_err() {
+                    let _ = e2.exception_clear();
+                }
             }
         }
     };
@@ -285,38 +289,6 @@ pub extern "system" fn Java_com_fuck_compressor_Native_nativeExtract<'local>(
     };
     match fuck_core::extract(Path::new(&arc), Path::new(&out), opt_pw(&pw)) {
         Ok(s) => s.files as jint,
-        Err(e) => throw(&mut env, &e),
-    }
-}
-
-/// Rough test hook: returns "ok:<len>" for reading `entry` fully via read_entry_fast.
-#[no_mangle]
-pub extern "system" fn Java_com_fuck_compressor_Native_nativeReadEntry<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    archive: JString<'local>,
-    entry: JString<'local>,
-    password: JString<'local>,
-) -> jbyteArray {
-    let arc = match read_jstring(&mut env, &archive) {
-        Ok(s) => s,
-        Err(e) => return throw(&mut env, &e),
-    };
-    let name = match read_jstring(&mut env, &entry) {
-        Ok(s) => s,
-        Err(e) => return throw(&mut env, &e),
-    };
-    let pw = match read_jstring(&mut env, &password) {
-        Ok(s) => s,
-        Err(e) => return throw(&mut env, &e),
-    };
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    match fuck_core::read_entry_fast(Path::new(&arc), &name, opt_pw(&pw), &mut |_, _| {}, &cancel) {
-        Ok(Some(bytes)) => match env.byte_array_from_slice(&bytes) {
-            Ok(a) => a.into_raw(),
-            Err(e) => throw(&mut env, &format!("JNI byte array error: {}", e)),
-        },
-        Ok(None) => std::ptr::null_mut(),
         Err(e) => throw(&mut env, &e),
     }
 }

@@ -231,9 +231,16 @@ pub fn decode_index(data: &[u8]) -> Result<Vec<Entry>, String> {
 }
 
 /// Sanitize an archive path for extraction; returns the relative safe path or an error.
+/// Platform rules: absolute paths, `..` components, empty paths and backslashes are always
+/// rejected. Windows additionally rejects drive letters/colons, trailing dots/spaces and
+/// reserved device names (CON, NUL, ...); on POSIX (Linux/Android) those are legal file names.
 pub fn sanitize_path(p: &str) -> Result<PathBuf, String> {
     let p = p.replace('\\', "/");
-    if p.starts_with('/') || p.contains(':') {
+    if p.starts_with('/') {
+        return Err(format!("unsafe archive path: {}", p));
+    }
+    #[cfg(windows)]
+    if p.contains(':') {
         return Err(format!("unsafe archive path: {}", p));
     }
     let mut out = PathBuf::new();
@@ -244,16 +251,19 @@ pub fn sanitize_path(p: &str) -> Result<PathBuf, String> {
         if comp == ".." {
             return Err(format!("unsafe archive path: {}", p));
         }
-        if comp.ends_with('.') || comp.ends_with(' ') {
-            return Err(format!("unsafe archive path (trailing dot/space): {}", p));
-        }
-        let stem = comp.split('.').next().unwrap_or("").to_ascii_uppercase();
-        const RESERVED: [&str; 22] = [
-            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-        ];
-        if RESERVED.contains(&stem.as_str()) {
-            return Err(format!("unsafe archive path (reserved device name): {}", p));
+        #[cfg(windows)]
+        {
+            if comp.ends_with('.') || comp.ends_with(' ') {
+                return Err(format!("unsafe archive path (trailing dot/space): {}", p));
+            }
+            let stem = comp.split('.').next().unwrap_or("").to_ascii_uppercase();
+            const RESERVED: [&str; 22] = [
+                "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+                "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+            ];
+            if RESERVED.contains(&stem.as_str()) {
+                return Err(format!("unsafe archive path (reserved device name): {}", p));
+            }
         }
         out.push(comp);
     }
@@ -264,35 +274,40 @@ pub fn sanitize_path(p: &str) -> Result<PathBuf, String> {
 }
 
 /// Validate all archive paths before extraction (all-or-nothing, no partial writes).
-/// Rejects unsafe paths and case-insensitive collisions at any directory level (Windows).
+/// On Windows: also rejects case-insensitive collisions at any directory level. On POSIX the
+/// file system is case-sensitive, so `A.txt` + `a.txt` are both kept.
 pub fn validate_extract_paths(paths: &[&str]) -> Result<Vec<PathBuf>, String> {
+    #[cfg(windows)]
     let mut casing: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
         let rel = sanitize_path(p)?;
-        let comps: Vec<String> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_string())
-            .collect();
-        let mut lower_acc = String::new();
-        let mut actual_acc = String::new();
-        for c in &comps {
-            if !lower_acc.is_empty() {
-                lower_acc.push('/');
-                actual_acc.push('/');
-            }
-            lower_acc.push_str(&c.to_lowercase());
-            actual_acc.push_str(c);
-            match casing.get(&lower_acc) {
-                Some(prev) if prev != &actual_acc => {
-                    return Err(format!(
-                        "refusing to extract '{}': case-insensitive name collision with '{}'",
-                        actual_acc, prev
-                    ));
+        #[cfg(windows)]
+        {
+            let comps: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect();
+            let mut lower_acc = String::new();
+            let mut actual_acc = String::new();
+            for c in &comps {
+                if !lower_acc.is_empty() {
+                    lower_acc.push('/');
+                    actual_acc.push('/');
                 }
-                Some(_) => {}
-                None => {
-                    casing.insert(lower_acc.clone(), actual_acc.clone());
+                lower_acc.push_str(&c.to_lowercase());
+                actual_acc.push_str(c);
+                match casing.get(&lower_acc) {
+                    Some(prev) if prev != &actual_acc => {
+                        return Err(format!(
+                            "refusing to extract '{}': case-insensitive name collision with '{}'",
+                            actual_acc, prev
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        casing.insert(lower_acc.clone(), actual_acc.clone());
+                    }
                 }
             }
         }

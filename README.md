@@ -1,4 +1,4 @@
-# Fuck压缩 (fuck) v0.4.0 — Windows / Linux 版（CLI + GUI）
+# Fuck压缩 (fuck) v0.4.0 — Windows / Linux / Android 版
 
 Rust 自研压缩引擎 + `.fuck` 原生容器 + zip / tar / tar.gz 兼容读写。
 
@@ -87,7 +87,7 @@ fuck --version | -V | -h | --help
 - 详细数据与说明：`docs/v2-fcm-benchmark.md`、`docs/v3-binary-benchmark.md`、`docs/qa-report-round2-2026-12-18.md`。
 
 ## Android 端（`D:\claude\fuck-android`，2026-12-19）
-`crates/fuck-android`（JNI cdylib，链接 fuck-core，arm64-v8a + x86_64）+ `D:\claude\fuck-android` 原生 Kotlin App（纯 android.* 控件、无 AndroidX，自签名 keystore `keystore/fuck.jks`，Release APK 1.6 MB）：「压缩」页（SAF 选文件/文件夹 → 缓存 → 引擎 → 存到所选位置；`.fuck`/`.zip`/`.tar.gz`、均衡/极限/快/不压缩、密码、进度条）；「浏览 · 解压」页（打开 .fuck/.zip/.tar/.tar.gz、加密包错/对密码、条目列表、文本 UTF-8/GBK/UTF-16 + 图片 + 十六进制预览、解压全部到 SAF 文件夹）。构建：`bash scripts/build-android.sh`（NDK r27c + JDK17 + Gradle 9.8.1）→ `D:\claude\fuck-android\dist\Fuck压缩-Android-v0.4.0.apk`。Android 15 x86_64 模拟器全流程实测（与本机 CLI 交叉校验哈希一致）。详见 `D:\claude\fuck-android\README.md`。
+`crates/fuck-android`（JNI cdylib，链接 fuck-core，arm64-v8a + x86_64，已按 16 KB 页对齐）+ `D:\claude\fuck-android` 原生 Kotlin App（纯 android.* 控件、无 AndroidX，minSdk 26 / targetSdk 36，自签名 keystore 不入库，Release APK 约 1.58 MB；手机安装方法见 `D:\claude\fuck-android\README.md`「在手机上安装」）：「压缩」页（SAF 选文件/文件夹 → 缓存 → 引擎 → 存到所选位置；`.fuck`/`.zip`/`.tar.gz`、均衡/极限/快/不压缩、密码、进度条）；「浏览 · 解压」页（打开 .fuck/.zip/.tar/.tar.gz、加密包错/对密码、条目列表、文本 UTF-8/GBK/UTF-16 + 图片 + 十六进制预览、解压全部到 SAF 文件夹）。构建：`bash scripts/build-android.sh`（NDK r27c + JDK17 + Gradle 9.8.1）→ `D:\claude\fuck-android\dist\Fuck压缩-Android-v0.4.0.apk`。Android 15 x86_64 模拟器全流程实测（与本机 CLI 交叉校验哈希一致）。详见 `D:\claude\fuck-android\README.md`。
 
 ## 图标与安装包（2026-12-19）
 统一图标取自手绘原图 `assets/icon-src.jpg`（`scripts/make_icon.py` → `assets/icon/fuck_{16..1024}.png` + `fuck.ico`，暖白圆角底板 + 墨迹；ICO 16–128 用 BMP 帧、256 用 PNG 帧）：已嵌入 `fuck-gui.exe`/`fuck.exe`（图标 + 版本资源，`build.rs` + `winresource`）、GUI 窗口图标（两平台，`with_icon` + `with_app_id("fuck-gui")`）、Linux .desktop/hicolor 图标。安装包：Windows `dist-win\Fuck压缩-Setup-0.4.0.exe`（Inno Setup 7，`installer/windows/fuck.iss`；快捷方式 + `.fuck` 关联 + 卸载）；Linux `dist-linux/fuck-compressor_0.4.0_amd64.deb` 与 `fuck-compressor-0.4.0-linux-x86_64.tar.gz`（`scripts/build-linux-deb.sh`；desktop 条目 + `application/x-fuck-archive` MIME + hicolor 图标 + install.sh）。构建/验收细节见 `docs/packaging.md`。
@@ -126,11 +126,12 @@ python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 - BCJ 对所有原生 x86/x64 PE/ELF 生效，跳过 .NET IL-only 程序集；对个别 DLL 仍有 ±1% 的小幅负收益。
 - zip 不支持 zip64 / 加密 / 非 store-deflate 方法；tar/tar.gz 写端 ustar，路径放不下时（单段 >100 字节或总长 >255 字节）自动改用 GNU LongLink (`././@LongLink`)，读端支持 ustar / PAX path / GNU 长名。
 - 加密仅 .fuck 密码模式；X25519 公钥模式未做。
-- 可移植性：Linux x86_64 已迁（早先列的 Windows 时区 FFI / 硬编码 `\` 已处理）；剩余是 Android/iOS/ARM64 与 32 位（`local_time_r` 的 time_t、FCM 固定 46MB 表不适合低内存手机、非 UTF-8 文件名、解压路径校验仍沿用 Windows 严格规则）。
+- 可移植性：Windows / Linux x86_64 / Android（arm64-v8a、x86_64）已迁；剩余是 iOS/ARM64 桌面与 32 位（FCM 固定 46MB 表不适合低内存手机、非 UTF-8 文件名）。解压路径校验从 Android 轮起按平台区分：Windows 保留保留设备名/大小写冲突/`:`/尾部点空格限制，POSIX（Linux/Android）只拦绝对路径与 `..`。
 - 部分底层错误信息仍为英文。
 - v0.1.0 / v0.2.x 旧 `.fuck` 存档均不兼容。
 
 ## 变更记录
+- v0.4.0（Android 第 7 轮 QA + core 修复，2026-12-19）：**core**：修加密 payload >8MiB（>8 个 1MiB 块、每线程多块）解密时 `payload length overflow`（`decrypt_range` 明文偏移独立累计，之前第 5 轮的修法在 chunks_per>1 时仍错；影响 CLI/GUI/Android，新增 9.5MB 加密往返回归测试）；`sanitize_path`/`validate_extract_paths` 的 Windows 规则按平台 gate（POSIX 允许 `a:b`、`aux.txt`、`A.txt`+`a.txt`）。**Android**：`.so` 加 `-Wl,-z,max-page-size=16384`（16KB 页设备）；targetSdk 36；keystore/口令移出仓库（`keystore.properties` gitignore）、`dist/` 与 `_qa/` 忽略、wrapper 加 sha256；API 35 状态栏改 edge-to-edge insets（蓝条垫到状态栏后）、导航栏深色图标；密码框掩码修复；`ui{}` 销毁后不弹窗、图片预览后台降采样+40M 像素上限防 OOM、`onDestroy` 后台关 session、失败清空旧归档状态、`catch Throwable` 防 busy 卡死、`cache/arc` 只留当前包、回调异常清除；UTF-16 BOM 按文本预览、截断提示【仅显示前 X / 共 Y】修好显示、保存默认 Download、`.tar.gz` 默认后缀、压大显示「增大 X%」、密码框切格式保留并提示限制、busy 置灰+清空拦截、取消文案；README 补手机安装说明与签名节。详见 `docs/qa-report-round7-android-2026-12-19.md`。
 - v0.4.0（Android 端，2026-12-19）：新增 `crates/fuck-android`（JNI：nativeOpen/nativePreview/nativeCompress(带进度回调)/nativeExtract/nativeClose/nativeVersion）与 `D:\claude\fuck-android` Kotlin App（压缩 / 浏览预览 / 解压全部，SAF，无 AndroidX，arm64-v8a+x86_64）；`scripts/build-android.sh` 一键构建；APK 图标复用统一手绘图。Android 15 x86_64 模拟器实测：压缩（文本/文件夹/加密/中文名/zip/tgz）、加密包密码重试、文本/图片/hex 预览、解压到 SAF 文件夹均通过，产物经宿主 CLI/python 校验哈希一致。
 - v0.4.0（第 6 轮 QA 修复，2026-12-19）：修 20 agent 报的问题：`.deb` 依赖改 `libc6 (>= 2.35)`（fuck-gui 强引用 `hypotf@GLIBC_2.35`）；tar.gz 的 `install.sh` 改纯 shell 生成 desktop（不再 sed，含 `& # 空格` 的 HOME 安全）、安装 MIME xml 并刷新缓存、未知参数报错退出；deb 加 `copyright`/`changelog.Debian.gz`/`md5sums`、Maintainer 换有效邮箱、`umask 022`、`SOURCE_DATE_EPOCH` + tar `--sort/--mtime/--owner=0` 可复现、Recommends/Depends 重整；`build-linux-wsl.sh` 重跑不再把 SHA256SUMS 覆写成 3 项、排除 `dist-win/`；`fuck.ico` 16–128 改 BMP DIB 帧（256 仍 PNG，修 .NET `System.Drawing.Icon` 读崩）、母版直接缩、圆角抗锯齿、空图保护；Wayland 设 `with_app_id("fuck-gui")`；`fuck-gui --version/--help` 不再开窗；坏 `.fuck` 命令行参数报“打不开”而不是弹压缩框；`xdg-open`/`rundll32`/`explorer` 启动失败如实报错、Linux 不谎称「打开方式对话框」；tar 写出补 GNU LongLink（>100B 文件名/>255B 路径不再报 path too long）；`localtime_r` time_t 按指针宽度；`build.rs` 改查 `CARGO_CFG_TARGET_OS`（交叉编译也正确）；Inno：`VersionInfoVersion=0.4.0.0`、`ChangesAssociations=yes`、`.fuck` 空键清理、命令行快捷方式改 `cmd /k`；README 补最终用户安装/启动/卸载说明，`docs/linux.md` 过时句清理。详见 `docs/qa-report-round6-2026-12-19.md`。
 - v0.4.0（图标 + 安装包，2026-12-19）：统一手绘图标（`scripts/make_icon.py` → `assets/icon/`）；Windows exe 嵌入图标与版本资源（`build.rs` + `winresource`，GUI/CLI 都做）；GUI 窗口图标 `with_icon`；Inno Setup 7 安装包（`installer/windows/fuck.iss` → `dist-win/Fuck压缩-Setup-0.4.0.exe`，快捷方式、`.fuck` 关联按用户/管理员双写、卸载）；Linux `.deb` + 便携 tar.gz（`installer/linux/*`、`scripts/build-linux-deb.sh`：desktop 条目、MIME、hicolor/pixmaps 图标、postinst 缓存刷新、install.sh）。详见 `docs/packaging.md`。

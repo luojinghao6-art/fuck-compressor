@@ -268,3 +268,51 @@ fn short_header_is_rejected() {
     }
     let _ = fs::remove_dir_all(&d);
 }
+
+/// Encrypted archive whose compressed payload has MORE than 8 1 MiB chunks: with 8 decrypt
+/// threads some threads then handle several chunks, which used to mix ciphertext offsets
+/// (including the 16-byte tags) with plaintext buffer offsets -> "payload length overflow".
+#[test]
+fn encrypted_large_multichunk_roundtrip() {
+    let d = tmp("enc_large");
+    let root = d.join("input");
+    fs::create_dir_all(&root).unwrap();
+    let mut x: u64 = 0x1234_5678_9abc_def1;
+    let mut rnd = Vec::with_capacity(9_500_000);
+    for _ in 0..9_500_000usize {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        rnd.push((x >> 32) as u8);
+    }
+    fs::write(root.join("big.bin"), &rnd).unwrap();
+    fs::write(root.join("note.txt"), b"small multi chunk encrypted payload ".repeat(500)).unwrap();
+    let out = d.join("enc_large.fuck");
+    // Store strategy keeps the payload incompressible-sized (>= 9.5 MB compressed -> > 8 chunks)
+    compress(&[root.clone()], &out, Some(Format::Fuck), Some("pw-large"), Strategy::Store, None).unwrap();
+    let len = fs::metadata(&out).unwrap().len();
+    assert!(len > 9_000_000, "archive too small: {}", len);
+    assert_eq!(fuck_core::read_entry(&out, "input/big.bin", Some("pw-large")).unwrap(), rnd);
+    let cancel = AtomicBool::new(false);
+    let fast = fuck_core::read_entry_fast(&out, "input/note.txt", Some("pw-large"), &mut |_, _| {}, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&fast[..], &b"small multi chunk encrypted payload ".repeat(500)[..]);
+    let ex = d.join("ex");
+    extract(&out, &ex, Some("pw-large")).unwrap();
+    assert_eq!(fs::read(ex.join("input").join("big.bin")).unwrap(), rnd);
+    assert!(ArchiveReader::open(&out, Some("wrong")).is_err());
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// POSIX (Linux/Android) keeps legal names that Windows forbids; Windows-only rules are gated.
+#[cfg(not(windows))]
+#[test]
+fn posix_legal_names_not_rejected() {
+    assert!(fuck_core::archive::sanitize_path("a:b.txt").is_ok());
+    assert!(fuck_core::archive::sanitize_path("aux.txt").is_ok());
+    assert!(fuck_core::archive::sanitize_path("trailing.").is_ok());
+    assert!(fuck_core::archive::validate_extract_paths(&["A.txt", "a.txt"]).is_ok());
+    assert!(fuck_core::archive::sanitize_path("../evil").is_err());
+    assert!(fuck_core::archive::sanitize_path("/abs").is_err());
+}

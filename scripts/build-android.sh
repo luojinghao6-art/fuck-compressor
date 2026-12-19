@@ -16,11 +16,17 @@ export CC_aarch64_linux_android="$NDK/aarch64-linux-android26-clang.cmd"
 export CC_x86_64_linux_android="$NDK/x86_64-linux-android26-clang.cmd"
 export AR_aarch64_linux_android="$NDK/llvm-ar.exe"
 export AR_x86_64_linux_android="$NDK/llvm-ar.exe"
+# 16 KB page-size devices (Android 15+, e.g. Pixel 8/9, Android 16 phones): NDK r27c does not
+# enable this by default, without it dlopen() of the .so fails on 16 KB-page kernels.
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 
 cd "$FUCK_ROOT"
 echo "== rust targets =="
-/d/cargo/bin/rustup target list --installed --toolchain stable-x86_64-pc-windows-gnu | grep -q aarch64-linux-android || \
+INSTALLED=$(/d/cargo/bin/rustup target list --installed --toolchain stable-x86_64-pc-windows-gnu)
+if ! echo "$INSTALLED" | grep -q aarch64-linux-android || ! echo "$INSTALLED" | grep -q x86_64-linux-android; then
   RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup /d/cargo/bin/rustup target add aarch64-linux-android x86_64-linux-android --toolchain stable-x86_64-pc-windows-gnu
+fi
 echo "== cargo build fuck-android (arm64-v8a) =="
 cargo +stable-x86_64-pc-windows-gnu build --release -p fuck-android --target aarch64-linux-android
 echo "== cargo build fuck-android (x86_64) =="

@@ -1259,7 +1259,8 @@ impl Parsed {
                 .min(8)
                 .min(total_chunks.max(1));
             let decrypt_range = |out_slice: &mut [u8], first: usize, last: usize, first_byte: usize| -> Result<(), String> {
-                let mut pos = first_byte;
+                let mut pos = first_byte; // ciphertext offset (includes the 16-byte tag of each chunk)
+                let mut off = 0usize;     // plaintext offset inside out_slice (no tags!)
                 for i in first..last {
                     let plain_len = chunk_size.min(comp_len - i * chunk_size);
                     let ct_len = plain_len + 16;
@@ -1269,12 +1270,12 @@ impl Parsed {
                     let nonce = chunk_nonce(&nonce_prefix, i as u64);
                     let aad = make_aad(&body_hash, b"PAY", i as u64, total_chunks as u64);
                     let pt = open(&pay_key, &nonce, &aad, &blob[pos..end])?;
-                    let off = pos - first_byte;
                     if off + pt.len() > out_slice.len() {
                         return Err("fuck: payload length overflow".into());
                     }
                     out_slice[off..off + pt.len()].copy_from_slice(&pt);
                     pos = end;
+                    off += plain_len;
                 }
                 Ok(())
             };
