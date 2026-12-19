@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -1111,7 +1111,7 @@ impl eframe::App for FuckApp {
                                 )
                                 .clicked()
                             {
-                                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                                open_dir_in_file_manager(&dir);
                                 open_dir_clicked = true;
                             }
                         }
@@ -1305,7 +1305,7 @@ impl eframe::App for FuckApp {
                 MenuAct::OpenFolder => {
                     if let Some(a) = &self.archive {
                         if let Some(dir) = a.path.parent() {
-                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            open_dir_in_file_manager(dir);
                         }
                     }
                 }
@@ -2467,13 +2467,36 @@ fn shell_open_default(path: &Path) {
 }
 
 #[cfg(not(windows))]
-fn shell_open_default(_path: &Path) {}
+fn shell_open_default(path: &Path) {
+    // xdg-open is the freedesktop equivalent of ShellExecute("open").
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
 
+#[cfg(windows)]
 fn shell_open_as(path: &Path) {
     let _ = std::process::Command::new("rundll32.exe")
         .arg("shell32.dll,OpenAs_RunDLL")
         .arg(path)
         .spawn();
+}
+
+/// On Linux there is no built-in "Open with…" dialog; hand the file to the desktop's default
+/// handler (xdg-open).
+#[cfg(not(windows))]
+fn shell_open_as(path: &Path) {
+    shell_open_default(path);
+}
+
+/// Reveal a folder in the system file manager (Explorer / xdg-open).
+fn open_dir_in_file_manager(dir: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
 }
 
 fn path_stats(inputs: &[PathBuf]) -> (u64, usize) {
@@ -2499,7 +2522,7 @@ fn path_stats(inputs: &[PathBuf]) -> (u64, usize) {
 }
 
 fn normalize_path(p: &Path) -> String {
-    match std::fs::canonicalize(p) {
+    let abs = match std::fs::canonicalize(p) {
         Ok(c) => c,
         Err(_) => {
             if p.is_absolute() {
@@ -2508,10 +2531,18 @@ fn normalize_path(p: &Path) -> String {
                 std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p)
             }
         }
+    };
+    let s = abs.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        // Windows paths are case-insensitive; compare normalized '\\' + lowercase.
+        s.replace('/', "\\").to_lowercase()
     }
-    .to_string_lossy()
-    .replace('/', "\\")
-    .to_lowercase()
+    #[cfg(not(windows))]
+    {
+        // POSIX paths are case-sensitive: use the canonical absolute path as-is.
+        s
+    }
 }
 
 /// Map common core error texts to friendly Chinese messages.
@@ -2637,12 +2668,22 @@ fn save_png(path: &Path, img: &egui::ColorImage) -> Result<(), String> {
 
 fn install_fonts(ctx: &egui::Context) {
     let candidates = [
+        // Windows
         "C:/Windows/Fonts/Deng.ttf",
         "C:/Windows/Fonts/Dengb.ttf",
         "C:/Windows/Fonts/msyh.ttc",
         "C:/Windows/Fonts/simhei.ttf",
         "C:/Windows/Fonts/simsun.ttc",
         "C:/Windows/Fonts/NotoSansSC-VF.ttf",
+        // Linux (Debian/Ubuntu, Fedora, Arch, WSL)
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
     ];
     for p in candidates {
         if let Ok(bytes) = std::fs::read(p) {

@@ -71,6 +71,9 @@ fuck --version | -V | -h | --help
 - 文本/源码：比 360压缩（7z -mx5 内核）小 12–20%，比 xz -9e 小 12–20%；二进制为 xz 的 94.8%。
 - 详细数据与说明：`docs/v2-fcm-benchmark.md`、`docs/v3-binary-benchmark.md`、`docs/qa-report-round2-2026-12-18.md`。
 
+## Linux 端（`dist-linux/`，2026-12-19）
+同一套源码迁出 CLI + GUI：`fuck`（CLI，glibc≥2.34）、`fuck-gui`（eframe glow，X11+Wayland 运行时 dlopen）、`fuck-static`（musl 全静态 CLI，零依赖；静态 musl 的 GUI 无法 dlopen X11 故不发）。运行时依赖、迁移改动、验证记录见 `docs/linux.md`；WSL 一键构建脚本 `scripts/build-linux-wsl.sh`（Ubuntu 24.04，产物拷回 `dist-linux/` + `SHA256SUMS.txt`，该目录 gitignore）。已在 WSL Ubuntu 24.04 上跑通 core 测试 35+13、CLI 全格式/加密/中文文件名、GUI 在 Xvfb+llvmpipe 下的自动驱动（打开/预览/截图/压缩对话框/加密包/open-default 提取）。
+
 ## 构建（Windows MinGW；本机 MSVC 链接器不可用）
 
 ```
@@ -107,6 +110,7 @@ python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 - v0.1.0 / v0.2.x 旧 `.fuck` 存档均不兼容。
 
 ## 变更记录
+- v0.4.0（Linux 端，2026-12-19）：代码迁移到 Linux（CLI + GUI）：eframe 启用 `x11`/`wayland` feature；core `zip.rs` 本地时区 unix 实现（`localtime_r`）；GUI `xdg-open` 打开文件/文件夹、`打开方式…` 降级为默认程序、Linux CJK 字体候选（Noto CJK / wqy-microhei / wqy-zenhei / DroidSansFallback / uming）、`normalize_path` POSIX 大小写敏感；`windows_subsystem` 属性加 `target_os="windows"` 条件。产物在 `dist-linux/`（见 `docs/linux.md`）。
 - v0.4.0（第 5 轮 QA 修复，2026-12-19）：修加密包 payload >1 MiB 时并行解密密文偏移错误（漏算每块 16B AEAD tag，3c50424 引入，CLI/GUI 全部路径报 decrypt failed）；4 字节 `FUCK` 头 panic；最小化窗口截图崩溃（改记 `SHOT_ERR`）；改名/无扩展名大图预览被 256 KiB 前缀截断报错（改为补读全量）；`looks_like_image` 收紧 BMP 魔数；深段条目进度停在 0%（按比例折算）；切到目录/TooBig 取消旧预览；打开/另存为前先取消预览避免双重并行解码；并行读取校验 FCM 流头 `raw_len`、限制未信任内存预留、出错即停其余 worker、不再上报假 100%；GBK 截断修补；`.ico` 归为二进制；Note 秒数按 codec 加权；自动驱动 busy 返回 `ERR busy`。测试 35 + 13 全过；详见 `docs/qa-report-round5-2026-12-19.md`。
 - v0.4.0（GUI 大文件预览/打开修复，2026-12-19）：进度改为整条目单调（不再按 4 MiB 段重置）；文本/hex 预览只解码前 256 KiB 前缀、图片大跨段走并行；新增并行单条目读取 `read_entry_fast`（46 MiB 条目 ~115s → ~29s）。详见 `docs/gui.md`。
 - v0.4.0（性能）：新增 FCM-Lite（codec 5，balanced 策略，GUI 默认均衡档）；并行解密；CRC32 硬件加速；FCM 热路径优化（常量表/扁平 StateMap/倒数表）。

@@ -58,7 +58,40 @@ fn local_offset_secs() -> i64 {
     -(bias as i64) * 60
 }
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn local_offset_secs() -> i64 {
+    // glibc / musl `struct tm` (x86_64): tm_gmtoff is seconds east of UTC for the current TZ.
+    #[repr(C)]
+    struct Tm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+        tm_gmtoff: core::ffi::c_long,
+        tm_zone: *const u8,
+    }
+    extern "C" {
+        fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut tm: Tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !localtime_r(&now, &mut tm).is_null() };
+    if ok {
+        tm.tm_gmtoff as i64
+    } else {
+        0
+    }
+}
+
+#[cfg(not(any(windows, all(unix, not(target_os = "macos")))))]
 fn local_offset_secs() -> i64 {
     0
 }

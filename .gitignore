@@ -3,3 +3,4 @@
 *.fuck
 *.tmp
 _qa/
+/dist-linux/
