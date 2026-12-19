@@ -209,3 +209,62 @@ fn balanced_parallel_and_prefix() {
     assert_eq!(&pr.bytes[..], &data[..1000]);
     let _ = fs::remove_dir_all(&d);
 }
+
+/// Encrypted archive whose compressed payload spans several 1 MiB AEAD chunks (regression for
+/// the parallel chunk-decrypt ciphertext offset that forgot the 16-byte tag per chunk).
+#[test]
+fn encrypted_multichunk_roundtrip() {
+    let d = tmp("enc_multi");
+    let root = d.join("input");
+    fs::create_dir_all(&root).unwrap();
+    // incompressible -> payload stays > 1 MiB compressed so several chunks exist
+    let mut x: u64 = 0x9e3779b97f4a7c15;
+    let mut rnd = Vec::with_capacity(1_600_000);
+    for _ in 0..1_600_000usize {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        rnd.push((x >> 32) as u8);
+    }
+    fs::write(root.join("rand.bin"), &rnd).unwrap();
+    let text = b"hello multi chunk encrypted payload ".repeat(2000);
+    fs::write(root.join("note.txt"), &text).unwrap();
+    let out = d.join("enc.fuck");
+    compress(&[root.clone()], &out, Some(Format::Fuck), Some("p@ss"), Strategy::Balanced, None).unwrap();
+    let len = fs::metadata(&out).unwrap().len();
+    assert!(len > (1 << 20) + 100_000, "archive too small to span several AEAD chunks: {}", len);
+
+    assert_eq!(fuck_core::read_entry(&out, "input/rand.bin", Some("p@ss")).unwrap(), rnd);
+    let cancel = AtomicBool::new(false);
+    let fast = fuck_core::read_entry_fast(&out, "input/note.txt", Some("p@ss"), &mut |_, _| {}, &cancel)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fast, text);
+    let mut rd = ArchiveReader::open(&out, Some("p@ss")).unwrap();
+    let pr = rd.preview_entry_cb("input/note.txt", 1000, &mut |_, _| true).unwrap().unwrap();
+    assert!(!pr.complete);
+    assert_eq!(&pr.bytes[..], &text[..1000]);
+    let ex = d.join("ex");
+    extract(&out, &ex, Some("p@ss")).unwrap();
+    assert_eq!(fs::read(ex.join("input").join("rand.bin")).unwrap(), rnd);
+    assert!(ArchiveReader::open(&out, Some("bad")).is_err());
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A 4-byte "FUCK" file (or any too-short header) must be rejected with an error, not panic.
+#[test]
+fn short_header_is_rejected() {
+    let d = tmp("short_hdr");
+    for (name, bytes) in [
+        ("f4.fuck", &b"FUCK"[..]),
+        ("f5.fuck", &b"FUCK\x03"[..]),
+        ("f100.fuck", &[0u8; 100][..]),
+    ] {
+        let p = d.join(name);
+        fs::write(&p, bytes).unwrap();
+        assert!(list(&p, None).is_err(), "{} must be rejected", name);
+        assert!(ArchiveReader::open(&p, None).is_err(), "{} must be rejected", name);
+        assert!(fuck_core::read_entry(&p, "x", None).is_err(), "{} must be rejected", name);
+    }
+    let _ = fs::remove_dir_all(&d);
+}

@@ -223,6 +223,9 @@ impl HeaderRaw {
         if data.len() < 4 || &data[0..4] != MAGIC {
             return Err("fuck: bad magic".into());
         }
+        if data.len() < 5 {
+            return Err("fuck: file too small for header".into());
+        }
         // v0.1.0 legacy archive (198-byte header, sha256 over first 166 bytes)
         if data.len() >= 198 && data[4] == 1 && ct_eq(&sha256(&data[..166]), &data[166..198]) {
             return Err(
@@ -1279,25 +1282,34 @@ impl Parsed {
                 decrypt_range(&mut out, 0, total_chunks, 0)?;
             } else {
                 let chunks_per = (total_chunks + nthreads - 1) / nthreads;
-                let mut bounds: Vec<(usize, usize, usize)> = Vec::with_capacity(nthreads);
+                // (first chunk, last chunk, plaintext byte offset of `first`, ciphertext byte
+                // offset of `first`). Plaintext chunks are chunk_size apart; ciphertext chunks
+                // are (chunk_size + 16) apart because every chunk carries a 16-byte AEAD tag.
+                let mut bounds: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(nthreads);
                 for t in 0..nthreads {
                     let first = t * chunks_per;
                     if first >= total_chunks {
                         break;
                     }
                     let last = ((t + 1) * chunks_per).min(total_chunks);
-                    bounds.push((first, last, first * chunk_size));
+                    let p_first = first
+                        .checked_mul(chunk_size)
+                        .ok_or_else(|| "fuck: payload size overflow".to_string())?;
+                    let c_first = first
+                        .checked_mul(chunk_size + 16)
+                        .ok_or_else(|| "fuck: payload size overflow".to_string())?;
+                    bounds.push((first, last, p_first, c_first));
                 }
                 let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
                 let mut rest: &mut [u8] = out.as_mut_slice();
                 std::thread::scope(|scope| {
-                    for &(first, last, first_byte) in &bounds {
-                        let last_byte = (last * chunk_size).min(comp_len);
-                        let (slice, tail) = rest.split_at_mut(last_byte - first_byte);
+                    for &(first, last, p_first, c_first) in &bounds {
+                        let p_last = (last * chunk_size).min(comp_len);
+                        let (slice, tail) = rest.split_at_mut(p_last - p_first);
                         rest = tail;
                         let first_err = &first_err;
                         scope.spawn(move || {
-                            if let Err(e) = decrypt_range(slice, first, last, first_byte) {
+                            if let Err(e) = decrypt_range(slice, first, last, c_first) {
                                 let mut fe = first_err.lock().unwrap();
                                 if fe.is_none() {
                                     *fe = Some(e);
@@ -1388,13 +1400,25 @@ fn decode_segment_cb(
             Ok(Some(d))
         }
         CODEC_FCM | CODEC_FCM_LITE => {
+            // Reject a codec stream whose declared raw length disagrees with the segment table
+            // BEFORE constructing the decoder (PartialFcm::new would otherwise trust it and
+            // allocate buffers sized from untrusted data). The lazy reader does the same check.
+            if piece.len() < 8 || u64::from_le_bytes(piece[..8].try_into().unwrap()) != seg.raw_len {
+                return Err("fuck: segment raw length mismatch".into());
+            }
             let mut cb = |produced: usize, _t: usize| report(produced);
             let (ok, data) = if seg.codec == CODEC_FCM {
                 let mut pf = fcm::PartialFcm::new(piece)?;
+                if pf.raw_len() as u64 != seg.raw_len {
+                    return Err("fuck: segment raw length mismatch".into());
+                }
                 let ok = pf.ensure_cb(target, &mut cb)?;
                 (ok, pf.into_data())
             } else {
                 let mut pf = fcm_lite::PartialFcmLite::new(piece)?;
+                if pf.raw_len() as u64 != seg.raw_len {
+                    return Err("fuck: segment raw length mismatch".into());
+                }
                 let ok = pf.ensure_cb(target, &mut cb)?;
                 (ok, pf.into_data())
             };
@@ -1461,6 +1485,7 @@ pub fn read_entry_parallel(
     let done_bytes = AtomicU64::new(0);
     let finished = AtomicBool::new(false);
     let cancelled = AtomicBool::new(false);
+    let aborted = AtomicBool::new(false);
     let nthreads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -1475,6 +1500,9 @@ pub fn read_entry_parallel(
                     cancelled.store(true, Ordering::Relaxed);
                     break;
                 }
+                if aborted.load(Ordering::Relaxed) {
+                    break;
+                }
                 let k = next_k.fetch_add(1, Ordering::Relaxed);
                 if k >= need.len() {
                     break;
@@ -1484,7 +1512,7 @@ pub fn read_entry_parallel(
                 let seg = &segs[si];
                 let mut last_done = 0u64;
                 let mut report = |produced: usize| -> bool {
-                    if cancel.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) || aborted.load(Ordering::Relaxed) {
                         return false;
                     }
                     let cur = if hi > 0 { overlap * (produced as u64).min(hi as u64) / hi as u64 } else { overlap };
@@ -1504,6 +1532,11 @@ pub fn read_entry_parallel(
                         *results[k].lock().unwrap() = Some(d);
                     }
                     Ok(None) => {
+                        // cancelled by `cancel` (or by a sibling's error via `aborted`):
+                        // stop the remaining workers either way.
+                        if aborted.load(Ordering::Relaxed) {
+                            break;
+                        }
                         cancelled.store(true, Ordering::Relaxed);
                         break;
                     }
@@ -1512,6 +1545,9 @@ pub fn read_entry_parallel(
                         if fe.is_none() {
                             *fe = Some(err);
                         }
+                        drop(fe);
+                        // don't make the caller wait for unrelated segments after a failure
+                        aborted.store(true, Ordering::Relaxed);
                         break;
                     }
                 }
@@ -1526,7 +1562,9 @@ pub fn read_entry_parallel(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            cb(e.size, e.size);
+            // Final report carries what was actually decoded: on error/cancel this is NOT 100%.
+            // (On success the workers have already accounted for every entry byte.)
+            cb(done_bytes.load(Ordering::Relaxed).min(e.size), e.size);
         });
         for h in handles {
             let _ = h.join();

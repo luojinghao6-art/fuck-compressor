@@ -795,7 +795,7 @@ impl PartialFcm {
             p.x = (p.x << 8) | b as u32;
         }
         let mut pred = Predictor::new();
-        pred.buf.reserve(raw_len.min(64 << 20));
+        pred.buf.reserve(raw_len.min(1 << 20)); // header is untrusted: cap the initial reservation
         pred.byte_start();
         p.pred = Some(pred);
         Ok(p)

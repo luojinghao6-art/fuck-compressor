@@ -34,7 +34,7 @@ Rust 自研压缩引擎 + `.fuck` 原生容器 + zip / tar / tar.gz 兼容读写
 - 每块 nonce = prefix(8)+块号(8)+0(8)；AAD = sha256(头 body) || kind || 块号 || 总块数；未加密头内未用字段须为规范 0。
 - 解压校验：头 sha256、AEAD tag、索引/载荷压缩数据 sha256、每文件 CRC32 + SHA-256（对解 filter 后的原始数据）。
 - 防 DoS：KDF 参数上限（m ≤ 256MiB、t ≤ 16、p ≤ 8）；分段解压预算**全局只计一次基数**：store 原长 + lzc 压缩×4096 + fcm 压缩×128 + 68MiB，总 raw 上限 4GiB、FCM 段 raw 合计 ≤1GiB，段 codec 仅 store/lzc/fcm；索引预算 comp×64+4MiB 且 ≤512MiB；zip/gzip 解压 comp×512+32MiB；LZC/FCM 截断流及时报错；路径穿越/大小写冲突写盘前全量校验。
-- **并行**：压缩时把可压段切成 4 MiB 子块、最多 12 个线程并行（`std::thread::scope`，进度经原子计数汇总回调）；整包解压/解包时各段并行解码（最多 8 线程）。预览走惰性按段解码（见 GUI 文档），只解码用到的 FCM 段前缀并缓存。
+- **并行**：压缩时把可压段切成 4 MiB 子块、最多 12 个线程并行（`std::thread::scope`，进度经原子计数汇总回调）；整包解压/解包时各段并行解码（最多 8 线程）。预览对文本/hex 只解前 256 KiB 前缀（图片全量；非图片扩展名前缀命中图片魔数时自动补读全量并缓存前缀），“用默认程序打开”/另存为走 `read_entry_fast` 并行单条目读取（最多 8 线程，各段只解到所需字节）。
 - **不兼容旧存档**：v0.1.0（198 字节头）、v0.2.x（version=1）、v0.3.x（version=2）都会给出明确提示“旧格式存档不兼容，请重压”。
 
 ## CLI
@@ -94,7 +94,7 @@ python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 ## 已知限制（v0.4）
 
 - 内存：整包读入内存；分段后单段 ≤16MiB。20MB 文本分 16+4MiB 两段实测：压缩峰值 ~116MB、解压 ~90MB；fast/lzc 解压峰值约 40MB；store 大文件峰值约 5×输入（多份拷贝）。绝对解压上限 4GiB（>4GiB 的单归档不支持）。
-- 速度：FCM 单线程约 0.15–0.5 MB/s（随电源模式波动极大，电池"办公"计划可能比插电慢数倍）；FCM-Lite 约快 2.5–3×。极限 16MiB 旧段内部是串行算术编码，无法再并行。
+- 速度：FCM 单线程约 0.15–0.5 MB/s（随电源模式波动极大，电池"办公"计划可能比插电慢数倍）；FCM-Lite 约快 2.5–3×。FCM 段内部是串行算术编码，无法再并行（新包可压段切成 4 MiB 子块，单段最深 ~4 MiB；旧 16 MiB 布局包深处文件首次预览较慢）。
 - BCJ 只对 x86/x64 PE/ELF 文件生效（ARM64、RISC-V 未做）；对无法归类为 exe 的裸二进制流不生效。
 - 小归档：`.fuck` 固定头 286B + 索引约 80B/条目（单文件约 360–400B），条目多时索引随之增长；~100KB 以下 FCM 收益有限。
 - 分段按文件边界（顺序为按扩展名排序后的固实流）：一个文件内部若前半随机后半文本仍是同一段；不可压数据是独立文件时才单独 store。
@@ -107,6 +107,7 @@ python scripts/regression_v2.py D:/claude/fuck/target/release/fuck.exe
 - v0.1.0 / v0.2.x 旧 `.fuck` 存档均不兼容。
 
 ## 变更记录
+- v0.4.0（第 5 轮 QA 修复，2026-12-19）：修加密包 payload >1 MiB 时并行解密密文偏移错误（漏算每块 16B AEAD tag，3c50424 引入，CLI/GUI 全部路径报 decrypt failed）；4 字节 `FUCK` 头 panic；最小化窗口截图崩溃（改记 `SHOT_ERR`）；改名/无扩展名大图预览被 256 KiB 前缀截断报错（改为补读全量）；`looks_like_image` 收紧 BMP 魔数；深段条目进度停在 0%（按比例折算）；切到目录/TooBig 取消旧预览；打开/另存为前先取消预览避免双重并行解码；并行读取校验 FCM 流头 `raw_len`、限制未信任内存预留、出错即停其余 worker、不再上报假 100%；GBK 截断修补；`.ico` 归为二进制；Note 秒数按 codec 加权；自动驱动 busy 返回 `ERR busy`。测试 35 + 13 全过；详见 `docs/qa-report-round5-2026-12-19.md`。
 - v0.4.0（GUI 大文件预览/打开修复，2026-12-19）：进度改为整条目单调（不再按 4 MiB 段重置）；文本/hex 预览只解码前 256 KiB 前缀、图片大跨段走并行；新增并行单条目读取 `read_entry_fast`（46 MiB 条目 ~115s → ~29s）。详见 `docs/gui.md`。
 - v0.4.0（性能）：新增 FCM-Lite（codec 5，balanced 策略，GUI 默认均衡档）；并行解密；CRC32 硬件加速；FCM 热路径优化（常量表/扁平 StateMap/倒数表）。
 - v0.4.0：payload 分段（version=3，payload_codec=4 mixed）：按文件边界识别不可压文件单独 store 段，可压段各自选 min(FCM, LZC-9)；二进制目录 95.7%→93.7%（比 v0.3 省 2.1%）；旧 version=2 存档明确提示不兼容；mixed_incompressible_segments 回归测试。

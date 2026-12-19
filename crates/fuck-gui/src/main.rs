@@ -528,11 +528,16 @@ impl FuckApp {
 
     fn reset_preview(&mut self) {
         self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.cancel_preview();
+        self.preview_prog = (0, 0);
+        self.preview_state = PreviewState::Empty;
+    }
+
+    /// Stop the running preview decode thread (if any) without touching the preview state.
+    fn cancel_preview(&mut self) {
         if let Some(t) = self.preview_cancel.take() {
             t.store(true, Ordering::Relaxed);
         }
-        self.preview_prog = (0, 0);
-        self.preview_state = PreviewState::Empty;
     }
 
     fn poll_tasks(&mut self, ctx: &egui::Context) {
@@ -1326,6 +1331,8 @@ impl eframe::App for FuckApp {
                     self.reader_loading = false;
                     self.reader_failed = false;
                     self.reset_preview();
+                    self.last_done_dir = None;
+                    self.last_opened = None;
                     self.status = "就绪 · 拖入文件或文件夹开始压缩，或用「文件 → 打开压缩包」".to_string();
                 }
                 MenuAct::About => {
@@ -1346,9 +1353,22 @@ impl eframe::App for FuckApp {
         if let Some(ctl) = &self.auto_dir {
             if self.pending_shot.is_none() {
                 if let Some(name) = self.shot_req.take() {
-                    let p = if Path::new(&name).is_absolute() { PathBuf::from(&name) } else { ctl.join(&name) };
-                    self.pending_shot = Some(p);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(0u8)));
+                    // A minimized (0×0) window makes eframe's glow backend read a 0-width
+                    // framebuffer → panic("chunk size must be non-zero") → abort. Skip instead.
+                    let unusable = ctx.input(|i| {
+                        let vp = i.viewport();
+                        vp.minimized.unwrap_or(false)
+                            || vp.inner_rect
+                                .map(|r| r.width() <= 0.0 || r.height() <= 0.0)
+                                .unwrap_or(false)
+                    });
+                    if unusable {
+                        auto_log(ctl, &format!("SHOT_ERR window minimized/zero-sized, screenshot skipped: {}", name));
+                    } else {
+                        let p = if Path::new(&name).is_absolute() { PathBuf::from(&name) } else { ctl.join(&name) };
+                        self.pending_shot = Some(p);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(0u8)));
+                    }
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -1547,6 +1567,9 @@ impl FuckApp {
                 }
             }
             "cancel" => {
+                if matches!(self.modal, Modal::Password(_)) {
+                    self.status = "已取消输入密码".to_string();
+                }
                 self.modal = Modal::None;
             }
             "extract" if parts.len() >= 2 => {
@@ -1611,6 +1634,8 @@ impl FuckApp {
                 self.reader_loading = false;
                 self.reader_failed = false;
                 self.reset_preview();
+                self.last_done_dir = None;
+                self.last_opened = None;
                 self.status = "就绪 · 拖入文件或文件夹开始压缩，或用「文件 → 打开压缩包」".to_string();
             }
             "resize" if parts.len() >= 3 => {
@@ -1665,11 +1690,15 @@ impl FuckApp {
                 let ok = idx
                     .and_then(|i| self.archive.as_ref().and_then(|a| a.rows.get(i)).map(|r| (i, !r.is_dir)));
                 match ok {
-                    Some((i, true)) if !self.busy() => {
-                        self.selected = Some(i);
-                        self.on_selection_changed(ctx);
-                        let kind = if parts[0] == "open-default" { LaunchKind::Default } else { LaunchKind::OpenAs };
-                        self.open_entry_with_system(ctx, i, kind);
+                    Some((i, true)) => {
+                        if self.busy() {
+                            auto_log(dir, "ERR busy");
+                        } else {
+                            self.selected = Some(i);
+                            self.on_selection_changed(ctx);
+                            let kind = if parts[0] == "open-default" { LaunchKind::Default } else { LaunchKind::OpenAs };
+                            self.open_entry_with_system(ctx, i, kind);
+                        }
                     }
                     Some((_, false)) => auto_log(dir, "ERR not a file"),
                     _ => auto_log(dir, "ERR no file selected"),
@@ -1683,8 +1712,12 @@ impl FuckApp {
                 let ok = idx
                     .and_then(|i| self.archive.as_ref().and_then(|a| a.rows.get(i)).map(|r| (i, !r.is_dir)));
                 match ok {
-                    Some((i, true)) if !self.busy() => {
-                        self.spawn_save_entry(ctx, i, PathBuf::from(parts[1]));
+                    Some((i, true)) => {
+                        if self.busy() {
+                            auto_log(dir, "ERR busy");
+                        } else {
+                            self.spawn_save_entry(ctx, i, PathBuf::from(parts[1]));
+                        }
                     }
                     Some((_, false)) => auto_log(dir, "ERR not a file"),
                     _ => auto_log(dir, "ERR no file selected"),
@@ -1746,6 +1779,9 @@ impl FuckApp {
         if row.is_dir {
             return;
         }
+        // A preview decode of this entry must not run in parallel with the extraction below
+        // (both would spin up read_entry_fast for the same bytes).
+        self.reset_preview();
         let short = row.name.rsplit('/').next().unwrap_or(&row.name).to_string();
         let dest = entry_temp_path(&a, &row.name);
         let do_launch = self.auto_dir.is_none() && std::env::var_os("FUCK_GUI_NO_LAUNCH").is_none();
@@ -1815,9 +1851,10 @@ impl FuckApp {
     fn spawn_save_entry(&mut self, ctx: &egui::Context, row_idx: usize, dest: PathBuf) {
         let Some(a) = self.archive.clone() else { return };
         let Some(row) = a.rows.get(row_idx).cloned() else { return };
-        if row.is_dir {
+        if row.is_dir || self.busy() {
             return;
         }
+        self.reset_preview();
         let short = row.name.rsplit('/').next().unwrap_or(&row.name).to_string();
         let pw = self.archive_pw.clone();
         self.active += 1;
@@ -1864,6 +1901,9 @@ impl FuckApp {
         self.preview_gen = self.preview_gen.wrapping_add(1);
         let gen = self.preview_gen;
         if row.is_dir {
+            if let Some(t) = self.preview_cancel.take() {
+                t.store(true, Ordering::Relaxed);
+            }
             self.pv_show = false;
             let prefix = if row.name.ends_with('/') {
                 row.name.clone()
@@ -1880,6 +1920,9 @@ impl FuckApp {
         }
         self.pv_show = true;
         if row.size > 48 * 1024 * 1024 {
+            if let Some(t) = self.preview_cancel.take() {
+                t.store(true, Ordering::Relaxed);
+            }
             self.preview_state = PreviewState::TooBig(row.size);
             return;
         }
@@ -1904,7 +1947,8 @@ impl FuckApp {
                     .map(|e| e.to_string_lossy().to_lowercase())
                     .unwrap_or_default();
                 let is_img = img_ext(&ext);
-                let previewable = is_img || ext == "ico" || ext == "svg" || text_ext(&ext);
+                // ico is NOT decodable here (no ico decoder): treat it as a binary (hex/Note).
+                let previewable = is_img || ext == "svg" || text_ext(&ext);
                 // Full bytes are only needed to decode an image; text/hex previews read a prefix
                 // and stop decoding as soon as it is available.
                 let max_bytes: usize = if is_img { usize::MAX } else { PREVIEW_PREFIX };
@@ -1922,10 +1966,11 @@ impl FuckApp {
                         Ok(mut g) => {
                             let (cost, max_seg) = g.entry_decode_cost_segments(&name, want);
                             if !previewable && cost > 512 * 1024 {
+                                let secs = g.entry_decode_eta_secs(&name, want);
                                 break Some(Plan::Note(format!(
-                                    "此文件是二进制文件，位于 FCM 高压缩段深处：在线预览需先解码约 {}（约 {} 秒）。\n双击列表或点「用默认程序打开」会在后台并行解压后用系统程序打开；也可点「解压到…」整包解压。",
+                                    "此文件是二进制文件，位于 FCM 高压缩段深处：在线预览需先解码约 {}（约 {} 秒）。\n双击列表或点「用默认程序打开」会在后台解码后用系统程序打开；也可点「解压到…」整包解压。",
                                     human(cost),
-                                    cost / 300_000
+                                    secs
                                 )));
                             }
                             // A prefix still has to be decoded from the start of its FCM segment
@@ -1980,7 +2025,7 @@ impl FuckApp {
                             }
                             match rd.try_lock() {
                                 Ok(mut g) => {
-                                    let r = g.preview_entry_cb(&name, max_bytes, &mut |done, target| {
+                                    let mut prog = |done: usize, target: usize| {
                                         if cancel.load(Ordering::Relaxed) {
                                             return false;
                                         }
@@ -1992,7 +2037,16 @@ impl FuckApp {
                                             ctx2.request_repaint();
                                         }
                                         true
-                                    });
+                                    };
+                                    let mut r = g.preview_entry_cb(&name, max_bytes, &mut prog);
+                                    // A non-img_ext entry can still BE an image (magic bytes): a
+                                    // truncated prefix would only make the image decoder fail, so
+                                    // read the whole entry in that case.
+                                    if let Ok(Some(pr)) = &r {
+                                        if !pr.complete && max_bytes < usize::MAX && looks_like_image(&pr.bytes) {
+                                            r = g.preview_entry_cb(&name, usize::MAX, &mut prog);
+                                        }
+                                    }
                                     break Some(r);
                                 }
                                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(15)),
@@ -2021,6 +2075,9 @@ impl FuckApp {
         }
         // reader still opening: show loading and let TaskOut::Reader re-trigger
         if !self.reader_failed {
+            if let Some(t) = self.preview_cancel.take() {
+                t.store(true, Ordering::Relaxed);
+            }
             self.spawn_reader(ctx);
             self.preview_state = PreviewState::Loading;
             return;
@@ -3292,12 +3349,25 @@ fn text_ext(ext: &str) -> bool {
 }
 
 fn looks_like_image(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG")
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
         || bytes.starts_with(b"GIF87a")
         || bytes.starts_with(b"GIF89a")
-        || bytes.starts_with(b"BM")
+        || looks_like_bmp(bytes)
         || (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+/// "BM" alone matches ordinary text ("BMW ..."); also require the reserved field to be zero
+/// and the DIB header size to be one of the known values.
+fn looks_like_bmp(b: &[u8]) -> bool {
+    if b.len() < 26 || &b[0..2] != b"BM" {
+        return false;
+    }
+    if b[6..10] != [0, 0, 0, 0] {
+        return false;
+    }
+    let dib = u32::from_le_bytes([b[14], b[15], b[16], b[17]]);
+    matches!(dib, 12 | 40 | 52 | 56 | 108 | 124)
 }
 
 fn looks_like_text(bytes: &[u8]) -> bool {
@@ -3328,15 +3398,7 @@ fn looks_like_text(bytes: &[u8]) -> bool {
 }
 
 fn decode_text(bytes: &[u8], truncated: bool) -> (String, &'static str) {
-    let mut slice = bytes;
-    if truncated && std::str::from_utf8(slice).is_err() {
-        for k in 1..=3usize {
-            if slice.len() > k && std::str::from_utf8(&slice[..slice.len() - k]).is_ok() {
-                slice = &slice[..slice.len() - k];
-                break;
-            }
-        }
-    }
+    let slice = bytes;
     if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return (String::from_utf8_lossy(&slice[3..]).to_string(), "UTF-8");
     }
@@ -3351,12 +3413,33 @@ fn decode_text(bytes: &[u8], truncated: bool) -> (String, &'static str) {
     if let Ok(s) = std::str::from_utf8(slice) {
         return (s.to_string(), "UTF-8");
     }
+    if truncated {
+        // The cut may split the last multi-byte UTF-8 character: drop 1..=3 trailing bytes.
+        for k in 1..=3usize {
+            if slice.len() > k {
+                if let Ok(s) = std::str::from_utf8(&slice[..slice.len() - k]) {
+                    return (s.to_string(), "UTF-8");
+                }
+            }
+        }
+    }
     let (cow, _, had) = encoding_rs::GBK.decode(slice);
     if !had {
-        (cow.to_string(), "GBK")
-    } else {
-        (String::from_utf8_lossy(slice).to_string(), "文本")
+        return (cow.to_string(), "GBK");
     }
+    if truncated {
+        // A cut inside a double-byte GBK character leaves a dangling lead byte: drop 1..=2
+        // trailing bytes and retry GBK before falling back to lossy UTF-8.
+        for k in 1..=2usize {
+            if slice.len() > k {
+                let (cow, _, had) = encoding_rs::GBK.decode(&slice[..slice.len() - k]);
+                if !had {
+                    return (cow.to_string(), "GBK");
+                }
+            }
+        }
+    }
+    (String::from_utf8_lossy(slice).to_string(), "未知")
 }
 
 fn make_preview(

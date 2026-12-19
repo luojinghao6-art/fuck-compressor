@@ -335,6 +335,9 @@ pub fn read_entry_fast(
         Format::Fuck => format::read_entry_parallel(archive_path, entry_path, password, cb, cancel),
         _ => {
             let bytes = read_entry(archive_path, entry_path, password)?;
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(None);
+            }
             cb(bytes.len() as u64, bytes.len() as u64);
             Ok(Some(bytes))
         }
@@ -521,10 +524,17 @@ impl FuckLazy {
             let take_end = end.min(seg_end);
             let len = (take_end - pos) as usize;
             let piece = {
-                // The FCM decoders speak (produced_in_segment, target_in_segment); translate to
-                // (done_in_range, total_range) so the UI shows one monotonic progress bar.
+                // The FCM decoders speak (produced_in_segment, target_in_segment). Decoding this
+                // segment has to produce `need = off + len` raw bytes (off bytes before the range
+                // are pre-roll); map that work proportionally onto `len` range bytes so the bar
+                // moves from the very first byte instead of sitting at 0% until the range start.
+                let need = off + len;
                 let mut seg_cb = |produced: usize, _target: usize| {
-                    let in_seg = produced.saturating_sub(off).min(len);
+                    let in_seg = if need == 0 {
+                        0
+                    } else {
+                        ((len as u128 * produced.min(need) as u128) / need as u128) as usize
+                    };
                     cb(base + in_seg, total)
                 };
                 self.segment_slice_cb(si, off, len, &mut seg_cb)?
@@ -541,6 +551,41 @@ impl FuckLazy {
             }
         }
         Ok(Some(out))
+    }
+
+    /// Rough single-core ETA in seconds for producing the first `need` bytes of `name`
+    /// (FCM ≈ 0.3 MB/s, FCM-Lite ≈ 0.9 MB/s; at least 1 second).
+    fn entry_decode_eta_secs(&self, name: &str, need: u64) -> u64 {
+        let Some(e) = self.entries.iter().find(|e| e.path == name) else { return 1 };
+        let total = e.size.min(need);
+        let end = e.stream_offset.saturating_add(total);
+        let mut pos = e.stream_offset;
+        let (mut fcm, mut lite) = (0u64, 0u64);
+        while pos < end {
+            let Some(si) = self.seg_index_for(pos) else { break };
+            let seg = &self.segments[si];
+            let seg_start = self.seg_starts[si];
+            let seg_end = seg_start.saturating_add(seg.raw_len);
+            let take_end = end.min(seg_end);
+            if self.decoded[si].is_none() {
+                let want = (take_end - seg_start) as usize;
+                let produced = match &self.active {
+                    Some((a, pf)) if *a == si => pf.produced_len(),
+                    _ => 0,
+                };
+                if want > produced {
+                    let c = (want - produced) as u64;
+                    if seg.codec == format::CODEC_FCM {
+                        fcm = fcm.saturating_add(c);
+                    } else if seg.codec == format::CODEC_FCM_LITE {
+                        lite = lite.saturating_add(c);
+                    }
+                }
+            }
+            pos = take_end;
+        }
+        let secs = fcm.saturating_add(299_999) / 300_000 + lite.saturating_add(899_999) / 900_000;
+        secs.max(1)
     }
 
     /// Raw bytes the FCM decoders must still produce before the first `need` bytes of this
@@ -637,6 +682,20 @@ impl FuckLazy {
         }
         if e.filter != bcj::FILTER_NONE && e.filter != bcj::FILTER_X86 {
             return Err(format!("fuck: unknown filter {} for {}", e.filter, e.path));
+        }
+        // Validate the whole declared range, not just the prefix: a malformed entry claiming
+        // bytes past the end of the payload must not yield a (CRC-invalid) prefix preview.
+        let total_raw = self
+            .segments
+            .iter()
+            .try_fold(0u64, |a, s| a.checked_add(s.raw_len))
+            .ok_or_else(|| "fuck: payload raw length overflow".to_string())?;
+        let end = e
+            .stream_offset
+            .checked_add(e.size)
+            .ok_or_else(|| "fuck: entry offset overflow".to_string())?;
+        if end > total_raw {
+            return Err(format!("fuck: entry {} out of range", e.path));
         }
         let whole = e.size <= max_bytes as u64;
         let want = if whole { e.size } else { max_bytes as u64 };
@@ -767,6 +826,14 @@ impl ArchiveReader {
         match &self.inner {
             ReaderInner::Fuck(lz) => lz.entry_decode_cost_segments(name, need),
             _ => (0, 0),
+        }
+    }
+
+    /// Rough single-core ETA in seconds for the first `need` bytes of `name` (>= 1).
+    pub fn entry_decode_eta_secs(&mut self, name: &str, need: u64) -> u64 {
+        match &self.inner {
+            ReaderInner::Fuck(lz) => lz.entry_decode_eta_secs(name, need),
+            _ => 1,
         }
     }
 

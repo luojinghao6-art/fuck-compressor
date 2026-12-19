@@ -15,7 +15,7 @@ Add-Content ctl\cmd.txt 'screenshot|shot1.png'
 - 轮询间隔 50ms；`cmd.txt` 里每行一条命令，`#` 开头为注释；参数用 `|` 分隔。
 - 每执行一条命令，`log.txt` 追加 `CMD <命令>` 与一行 `STATE ...` 状态快照；截图完成追加 `SHOT <路径>`（或 `SHOT_ERR`）。
 - 截图由 GUI 自己通过 `ViewportCommand::Screenshot` 读取自己的帧缓冲并保存 PNG（物理像素，含 DPI 缩放），不依赖窗口在屏幕前台，不会被遮挡/抢焦点。
-- 状态行格式：`STATE archive=<名|-> rows=<n> selected=<Some(i)|None> modal=<none|pick|compress|password|message(..)|info> preview=<empty|loading|text(编码,字符数,字节数[,truncated])|hex(显示/总)|image(WxH)|dir(n)|toobig(n)|error(..)> running=<0|1> status=<状态栏文本>`
+- 状态行格式：`STATE archive=<名|-> rows=<n> selected=<Some(i)|None> modal=<none|pick|compress|password|message(..)|info> preview=<empty|loading|text(编码,字符数,字节数[,truncated])|hex(显示/总)|image(WxH)|dir(n)|toobig(n)|note(..)|error(..)> running=<true|false> status=<状态栏文本>`
 
 ## 命令一览
 | 命令 | 作用 |
@@ -43,14 +43,14 @@ Add-Content ctl\cmd.txt 'screenshot|shot1.png'
 | `quit` | 退出程序 |
 
 ## 注意
-- 异步任务（打开/压缩/解压/测试/预览加载）需要等下一条命令或 sleep 后再 `state`/`screenshot`；`STATE` 里的 `running=1`、`preview=loading` 表示还在跑。
+- 异步任务（打开/压缩/解压/测试/预览加载）需要等下一条命令或 sleep 后再 `state`/`screenshot`；`STATE` 里的 `running=true`、`preview=loading` 表示还在跑（该字段输出的是 `true`/`false`）。
 - 每次启动会 `READY`；进程退出后日志文件保留。
 - 日志/截图目录由测试者自管；不要用桌面级 mouse_event / SetForegroundWindow 方式驱动 GUI（会抢用户窗口焦点）。
 
 ## 约束与健壮性（H 轮后）
 - `cmd.txt` 必须无 BOM 的 UTF-8、以 `\n` 结尾追加；驱动现按字节偏移增量读取：文件被截断/重写会自动归零重读，只有以换行结尾的完整行才会执行，半行不会提前执行。
 - 参数以 `|` 分隔，参数本身不能含 `|`；`type|` 仅作用于密码框；空文本可用 `type|`（空）提交会提示"请输入密码"。
-- 任务进行中（running=1）再发 `go`/`extract`/`extract-here`/`test` 会得到 `ERR busy`；目标文件已存在时首次 `go` 返回 `ERR 目标文件已存在…`（confirm_overwrite 置位），再次 `go` 才会覆盖。
+- 任务进行中（`running=true`）再发 `go`/`extract`/`extract-here`/`test`/`open-default`/`open-as`/`saveas` 会得到 `ERR busy`；目标文件已存在时首次 `go` 返回 `ERR 目标文件已存在…`（confirm_overwrite 置位），再次 `go` 才会覆盖。
 - 新增行为：`fmt|n` 切换格式会联动输出后缀并把非 .fuck 的 use_pw 置 off；`open|加密包` 后 `type|密码` + `submit` 可直接打开；错密码会在密码框内联报错并可再次 `type`/`submit` 重试（旧归档保留）。
 
 ## 追加命令（用系统程序打开 / 另存为）
@@ -71,4 +71,4 @@ STATE 增加 `cwd=<相对路径或 />`（当前所在目录）。
 
 ## 性能相关补充
 - `STATE` 增加 `progress=<已处理原始字节>/<总原始字节>`（压缩任务进行中会递增；空闲/完成后为 0/0）。
-- 打开压缩包后会在后台预热 `ArchiveReader`（解码整包进内存），预热完成前 `select` 会显示 `preview=loading`，完成后同一操作立即返回 `text(...)`；自动化测试可在 `open` 后等待若干秒再连续 `select` 验证切换速度。
+- 打开压缩包后会在后台创建惰性 `ArchiveReader`（只读头/索引/段表，不整包解码）；创建完成前 `select` 会显示 `preview=loading`（或旧预览状态），`TaskOut::Reader` 到达后会用当前选中项重新触发预览；之后 `select` 走懒解码（文本/hex 只解前 256 KiB 前缀，图片全量），已解前缀/整段缓存在 reader 里，同一段再选秒开。自动驱动下 `screenshot` 若窗口被最小化/尺寸为 0 会记 `SHOT_ERR … skipped` 而不是发截图（避免 eframe 0×0 缓冲崩溃）。
