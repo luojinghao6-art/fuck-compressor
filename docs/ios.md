@@ -100,7 +100,7 @@ bash /d/claude/fuck/scripts/build-ios.sh
 `EXTRA_STATIC_LIBS=link/libfuck_core_ios_mac.a VERSION=0.4.0 APP_DISPLAY="Fuck压缩" bash D:/claude/ios-ipa/tools/build_ipa.sh D:/claude/fuck-ios FuckCompressor com.fuck.compressor 15.0` →
 复制为 `dist/FuckCompressor-0.4.0-arm64.ipa`。`build_ipa.sh` 每次 `rm -rf build/`，所以改写后的静态库放 `link/` 不放 `build/`。
 
-当前产物（build 2）：`FuckCompressor.ipa` 499,042 B，`sha256 8f18ca0ac005ca62c55da18d2c696172a57f44454835146cf55ad902ae509bd2`
+当前产物（build 3）：`FuckCompressor.ipa` 502,115 B，`sha256 bceeca15c82a1c9f17150c3ae95b73a05c081977a2316e19c665a8f79e4fe50c`
 （exe 1,088,896 B；最终以你本地 `dist/` 里 verify 输出为准）。
 （exe 1,088,544 B；最终以你本地 `dist/` 里 verify 输出为准）。
 
@@ -124,7 +124,15 @@ build 2 修复（两层）：
 - 打开压缩包（要存书签做最近打开）与「解压全部到…」选目标文件夹仍用 `asCopy:NO`，依赖上面的 plist 声明；文件夹选择器另需 `public.folder` 已声明。
 - `CFBundleVersion` 升到 2（`scripts/build-ios.sh` 的 `BUILDNO` 默认值）。
 
-如还有条目被禁用：先确认装的是 build 2（`⋮ → 关于` 或设置里看版本号仍是 0.4.0，但 ipa 文件名/大小是 499,042 B、sha256 8f18ca0a…）。
+### build 2 真机：一点击就闪退（build 3 回退 + 内置崩溃日志）
+
+build 2 把「添加文件 / 添加文件夹」改成了导入模式 `asCopy:YES`（build 1 的 open-in-place 选择器至少能正常弹出、不会崩）。真机一点就闪退，最可能是 `asCopy:YES` 这条路（或它 + `allowsMultipleSelection`/文件夹类型的组合）在设备上炸了。build 3 处理：
+- 「添加文件 / 添加文件夹」改回 `asCopy:NO`（open-in-place）——靠 build 2 已加好的 `LSSupportsOpeningDocumentsInPlace` + `CFBundleDocumentTypes` 让条目可选；列目录/打开压缩包/解压目标文件夹本来就都是 `asCopy:NO`，现在四个打开类选择器统一。
+- 选择器 delegate、`handlePickedURLs` 包 `@try/@catch (NSException *)`：ObjC 异常不再直接杀进程，改为弹窗显示 `name: reason`。
+- 新增 `src/FKCrash.h/.m`（`main()` 最开头 `FKCrashInstallHandlers()`）：`NSSetUncaughtExceptionHandler` 写 `name/reason/callStackSymbols`；`SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP` 处理函数用 `backtrace` + `backtrace_symbols_fd` 写信号号与栈帧再恢复默认动作重抛（系统崩溃报告照常生成）。写到 `<Documents>/fk_last_crash.txt`；下次启动 `viewDidAppear` 若发现该文件，弹窗「上次运行崩溃了」显示内容并删除文件（`UIFileSharingEnabled` 下也可在「文件 → 我的 iPhone → Fuck压缩」里看到它）。
+- 如果再闪退：重开 App 把弹窗截图发来（或看上面那个 txt）；若连启动都崩（弹窗都出不来），还能用电脑的崩溃日志：`%APPDATA%\Apple Computer\Logs\CrashReporter\MobileDevice\<设备>` 或手机 设置 → 隐私与安全性 → 分析与改进 → 分析数据 → `FuckCompressor-*.ips`。
+
+如还有条目被禁用：先确认装的是 build 3（`⋮ → 关于` 或设置里看版本号仍是 0.4.0，但 ipa 大小是 502,115 B、sha256 bceeca15…）。
 
 ## 静态核对（交付前必做）
 
