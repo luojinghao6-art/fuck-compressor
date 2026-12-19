@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fuck-core", "crates/fuck-cli", "crates/fuck-gui", "crates/fuck-android"]
+members = ["crates/fuck-core", "crates/fuck-cli", "crates/fuck-gui", "crates/fuck-android", "crates/fuck-ios"]
 default-members = ["crates/fuck-core", "crates/fuck-cli", "crates/fuck-gui"]
 
 [profile.release]

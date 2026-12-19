@@ -1119,6 +1119,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuck-ios"
+version = "0.4.0"
+dependencies = [
+ "fuck-core",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"

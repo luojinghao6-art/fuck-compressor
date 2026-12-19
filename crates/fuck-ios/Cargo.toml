@@ -1,0 +1,12 @@
+[package]
+name = "fuck-ios"
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "fuck_core_ios"
+crate-type = ["staticlib"]
+
+[dependencies]
+fuck-core = { path = "../fuck-core" }
