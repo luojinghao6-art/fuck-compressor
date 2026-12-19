@@ -4,3 +4,4 @@
 *.tmp
 _qa/
 /dist-linux/
+/dist-win/

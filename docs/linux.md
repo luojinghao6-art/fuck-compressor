@@ -12,6 +12,8 @@
 
 `dist-linux/` 在 `.gitignore` 里（不进 git），重新构建用 `scripts/build-linux-wsl.sh`。
 
+**安装包**（见 `docs/packaging.md`）：`scripts/build-linux-deb.sh` 生成 `dist-linux/fuck-compressor_0.4.0_amd64.deb`（装 `/usr/bin/{fuck,fuck-gui,fuck-static}`、`.desktop`、`application/x-fuck-archive` MIME、hicolor 16–512 图标、文档；`sudo dpkg -i` 或 `sudo apt install ./fuck-compressor_0.4.0_amd64.deb`）和 `dist-linux/fuck-compressor-0.4.0-linux-x86_64.tar.gz`（`install.sh` 或 `install.sh --user`）。图标来源 `assets/icon-src.jpg` → `scripts/make_icon.py` → `assets/icon/`。
+
 ## 运行时依赖
 
 - CLI：无额外依赖（`fuck-static` 连 libc 都不需要）。

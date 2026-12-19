@@ -3772,14 +3772,27 @@ fn type_name(name: &str) -> String {
     }
 }
 
+/// Window/taskbar icon: the same hand-drawn mark used for the .ico / Linux hicolor icons.
+fn load_window_icon() -> Option<Arc<egui::IconData>> {
+    let bytes = include_bytes!("../../../assets/icon/fuck_256.png");
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    Some(Arc::new(egui::IconData { rgba: rgba.into_raw(), width, height }))
+}
+
 fn main() -> eframe::Result {
     let auto = std::env::var_os("FUCK_GUI_CTL").map(|v| !v.is_empty()).unwrap_or(false);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1040.0, 700.0])
+        .with_min_inner_size([880.0, 560.0])
+        .with_title("Fuck压缩")
+        .with_active(!auto);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1040.0, 700.0])
-            .with_min_inner_size([880.0, 560.0])
-            .with_title("Fuck压缩")
-            .with_active(!auto),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

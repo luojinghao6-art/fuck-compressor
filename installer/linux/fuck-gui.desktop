@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Fuck压缩
+Name[en]=Fuck Compress
+GenericName=压缩工具
+GenericName[en]=Archive Tool
+Comment=自研压缩引擎（.fuck / zip / tar / tar.gz）
+Comment[en]=Self-developed compression engine (.fuck / zip / tar / tar.gz)
+Exec=/usr/bin/fuck-gui %F
+TryExec=/usr/bin/fuck-gui
+Icon=fuck
+Terminal=false
+Categories=Utility;Archiving;Compression;
+Keywords=fuck;compress;archive;zip;tar;压缩;解压;打包;
+StartupNotify=true
+StartupWMClass=fuck-gui
+MimeType=application/x-fuck-archive;
