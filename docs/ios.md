@@ -100,7 +100,7 @@ bash /d/claude/fuck/scripts/build-ios.sh
 `EXTRA_STATIC_LIBS=link/libfuck_core_ios_mac.a VERSION=0.4.0 APP_DISPLAY="Fuck压缩" bash D:/claude/ios-ipa/tools/build_ipa.sh D:/claude/fuck-ios FuckCompressor com.fuck.compressor 15.0` →
 复制为 `dist/FuckCompressor-0.4.0-arm64.ipa`。`build_ipa.sh` 每次 `rm -rf build/`，所以改写后的静态库放 `link/` 不放 `build/`。
 
-当前产物：`FuckCompressor.ipa` 498,352 B，`sha256 fc50269164271ddd1a18cb4b0c6aaae799ba3cc3297e0dad1cf5d737be1e4d70`
+当前产物：`FuckCompressor.ipa` 498,613 B，`sha256 b4e59b8b3cfca0f273e6f34e37f34de4de426b80de9a3dd738a9410fdc40f090`
 （exe 1,088,544 B；最终以你本地 `dist/` 里 verify 输出为准）。
 
 ## 静态核对（交付前必做）
