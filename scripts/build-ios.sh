@@ -30,7 +30,7 @@ python "$APP_W/tools/patch_ar.py" "$(cd "$FUCK_ROOT" && pwd -W)/target/aarch64-a
 
 echo "== objc + link + package =="
 cd "$APP"
-EXTRA_STATIC_LIBS="link/libfuck_core_ios_mac.a" VERSION="${VERSION:-0.4.0}" BUILDNO="${BUILDNO:-1}" APP_DISPLAY="Fuck压缩" \
+EXTRA_STATIC_LIBS="link/libfuck_core_ios_mac.a" VERSION="${VERSION:-0.4.0}" BUILDNO="${BUILDNO:-2}" APP_DISPLAY="Fuck压缩" \
   bash "$IPA_TOOLS/build_ipa.sh" "$APP_W" FuckCompressor com.fuck.compressor 15.0
 mkdir -p "$APP/dist"
 cp "$APP/dist/FuckCompressor.ipa" "$APP/dist/FuckCompressor-0.4.0-arm64.ipa"

@@ -100,8 +100,31 @@ bash /d/claude/fuck/scripts/build-ios.sh
 `EXTRA_STATIC_LIBS=link/libfuck_core_ios_mac.a VERSION=0.4.0 APP_DISPLAY="Fuck压缩" bash D:/claude/ios-ipa/tools/build_ipa.sh D:/claude/fuck-ios FuckCompressor com.fuck.compressor 15.0` →
 复制为 `dist/FuckCompressor-0.4.0-arm64.ipa`。`build_ipa.sh` 每次 `rm -rf build/`，所以改写后的静态库放 `link/` 不放 `build/`。
 
-当前产物：`FuckCompressor.ipa` 498,613 B，`sha256 b4e59b8b3cfca0f273e6f34e37f34de4de426b80de9a3dd738a9410fdc40f090`
+当前产物（build 2）：`FuckCompressor.ipa` 499,042 B，`sha256 8f18ca0ac005ca62c55da18d2c696172a57f44454835146cf55ad902ae509bd2`
+（exe 1,088,896 B；最终以你本地 `dist/` 里 verify 输出为准）。
 （exe 1,088,544 B；最终以你本地 `dist/` 里 verify 输出为准）。
+
+## 实装问题记录
+
+### build 1 真机：文件 / 文件夹选择器里的条目全是灰的，点不动
+
+真机装 build 1 后「添加文件 / 添加文件夹」弹出的系统文件选择器里条目不可选。原因：两个导入选择器用了
+`initForOpeningContentTypes:… asCopy:NO`（open-in-place 模式），而 open-in-place 要求：
+1. Info.plist 有 `LSSupportsOpeningDocumentsInPlace = YES`（否则系统不允许就地打开，条目全禁用）；
+2. 应用在 `CFBundleDocumentTypes` 里声明了它能打开的类型 —— 选择器只放行「类型符合已声明 UTI」的条目，
+   我们之前用的是通用模板 Info.plist，既没有这个键也没有声明，所以所有文件/文件夹都被禁用。
+
+build 2 修复（两层）：
+- `D:\claude\fuck-ios\Info.plist` 覆盖模板：加 `LSSupportsOpeningDocumentsInPlace`、`UIFileSharingEnabled`，
+  `CFBundleDocumentTypes` 声明 `public.item` / `public.folder` / `public.data` / `public.content` / `public.archive` /
+  `public.text` / `public.image` / `public.zip-archive` / `public.tar-archive` / `org.gnu.gnu-zip-archive` / `com.fuck.archive`，
+  并 `UTExportedTypeDeclarations` 导出 `com.fuck.archive`（扩展名 `.fuck`）。build_ipa.sh 检测到 app 目录自带 Info.plist 会整份替换模板。
+- 压缩页的「添加文件 / 添加文件夹」改成 **导入模式 `asCopy:YES`**：系统直接把选中的文件/文件夹复制进 App 沙盒临时目录，
+  不依赖 open-in-place 权限与已声明类型（反正我们本来就要复制进 `Caches/picked/`）。
+- 打开压缩包（要存书签做最近打开）与「解压全部到…」选目标文件夹仍用 `asCopy:NO`，依赖上面的 plist 声明；文件夹选择器另需 `public.folder` 已声明。
+- `CFBundleVersion` 升到 2（`scripts/build-ios.sh` 的 `BUILDNO` 默认值）。
+
+如还有条目被禁用：先确认装的是 build 2（`⋮ → 关于` 或设置里看版本号仍是 0.4.0，但 ipa 文件名/大小是 499,042 B、sha256 8f18ca0a…）。
 
 ## 静态核对（交付前必做）
 
