@@ -1,0 +1,13 @@
+[package]
+name = "fuck-android"
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "fuck_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+fuck-core = { path = "../fuck-core" }
+jni = { version = "0.21", default-features = false }
