@@ -11,7 +11,7 @@ fn main() {
         res.set("FileVersion", "0.4.0");
         res.set("ProductVersion", "0.4.0");
         res.set("OriginalFilename", "fuck.exe");
-        res.set("LegalCopyright", "MIT License");
+        res.set("LegalCopyright", "PolyForm Noncommercial 1.0.0");
         res.compile().expect("failed to compile Windows resources (windres)");
     }
 }

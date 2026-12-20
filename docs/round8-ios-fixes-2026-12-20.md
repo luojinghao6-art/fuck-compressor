@@ -1,7 +1,7 @@
 # 第 8 轮 QA 修复记录（iOS build 4，2026-12-20）
 
 对应报告：`docs/qa-report-round8-ios-2026-12-20.md`（20 agent，`_qa/round8-ios/aNN/report.md`）。
-新产物：`D:\claude\fuck-ios\dist\FuckCompressor.ipa`，**554,148 B**，sha256 `b190cdfabb010752375a8bf9374a229263e3de2ce225435fbb4010aacf9f6e36`，
+新产物：`D:\claude\fuck-ios\dist\FuckCompressor.ipa`，**554,197 B**，sha256 `2ac97bb23d7c80a9e735f1cbf099a0105ea9840ace7831470817c8f639ab001c`，
 exe 1,156,704 B，`CFBundleVersion=4`，`verify_ipa.py RESULT: OK`，autostub missing 0，`LC_BUILD_VERSION platform=2 minos=15.0 sdk=16.5`。
 
 验证：`cargo test -p fuck-core --release` 36 unit + 15 integration 全过；`cargo test -p fuck-ios --release` 2 项（新增 zip/tar 前缀预览 + 大小写冲突拒绝 + 空 outdir + 早到取消）全过；

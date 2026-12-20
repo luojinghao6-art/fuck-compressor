@@ -15,7 +15,7 @@
 
 | 位置 | 做法 |
 |---|---|
-| Windows `fuck-gui.exe` / `fuck.exe` 文件图标 + 版本信息 | `crates/fuck-gui/build.rs`、`crates/fuck-cli/build.rs`：`winresource`（普通 `[build-dependencies]`，crate 本身跨平台可编译）+ `if std::env::var("CARGO_CFG_TARGET_OS") == "windows"`（**看目标 OS 而不是 `#[cfg(target_os)]` 的宿主**，交叉编译也对）把 `assets/icon/fuck.ico` 编进 PE 资源；版本信息 ASCII：ProductName `Fuck Compress`、FileVersion `0.4.0`、OriginalFilename `fuck-gui.exe` / `fuck.exe`、LegalCopyright `MIT License`（`CompanyName` 无） |
+| Windows `fuck-gui.exe` / `fuck.exe` 文件图标 + 版本信息 | `crates/fuck-gui/build.rs`、`crates/fuck-cli/build.rs`：`winresource`（普通 `[build-dependencies]`，crate 本身跨平台可编译）+ `if std::env::var("CARGO_CFG_TARGET_OS") == "windows"`（**看目标 OS 而不是 `#[cfg(target_os)]` 的宿主**，交叉编译也对）把 `assets/icon/fuck.ico` 编进 PE 资源；版本信息 ASCII：ProductName `Fuck Compress`、FileVersion `0.4.0`、OriginalFilename `fuck-gui.exe` / `fuck.exe`、LegalCopyright `PolyForm Noncommercial 1.0.0`（`CompanyName` 无） |
 | GUI 窗口 / 任务栏图标（Win + Linux） | `main.rs` `load_window_icon()` 用 `include_bytes!("../../../assets/icon/fuck_256.png")` 解码成 `egui::IconData`，`ViewportBuilder::with_icon`；另设 `.with_app_id("fuck-gui")`（Wayland 下 `xdg_toplevel.set_app_id`，窗口归组/图标靠它）。X11 下 winit 会设 `_NET_WM_ICON`（实测 256×256 帧与 `fuck_256.png` 逐像素一致），`WM_CLASS=fuck-gui` 与 desktop 的 `StartupWMClass` 一致 |
 | Windows 安装器自身图标 | `installer/windows/fuck.iss` → `SetupIconFile=assets\icon\fuck.ico`、`UninstallDisplayIcon` |
 | Windows 快捷方式 / `.fuck` 关联图标 | 快捷方式 `IconFilename: {app}\fuck.ico`；`.fuck` 的 `DefaultIcon = "{app}\fuck.ico,0"` |

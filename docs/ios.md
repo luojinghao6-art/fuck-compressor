@@ -5,8 +5,8 @@ Windows 上不带 Mac / Xcode 打出的 arm64 `.ipa`：与桌面 / Android 同�
 
 ## 产物
 
-- `D:\claude\fuck-ios\dist\FuckCompressor.ipa`（同内容副本 `FuckCompressor-0.4.0-arm64.ipa`），约 0.53 MB（build 4，554,148 B，
-  sha256 `b190cdfabb010752375a8bf9374a229263e3de2ce225435fbb4010aacf9f6e36`）：
+- `D:\claude\fuck-ios\dist\FuckCompressor.ipa`（同内容副本 `FuckCompressor-0.4.0-arm64.ipa`），约 0.53 MB（build 4，554,197 B，
+  sha256 `2ac97bb23d7c80a9e735f1cbf099a0105ea9840ace7831470817c8f639ab001c`）：
   `Payload/FuckCompressor.app/{FuckCompressor, Info.plist, PkgInfo, Icon-20@2x, Icon-20@3x, Icon-29@2x, Icon-29@3x, Icon-40@2x, Icon-40@3x, Icon-60@2x, Icon-60@3x, Icon-76@2x}`
 - 可执行文件 arm64 / `MH_EXECUTE` / `platform=2 (iOS)` / minos 15.0.0；依赖全部是 `/System/Library/...` 与 `/usr/lib/...`（见下方静态核对输出）。
 - bundle id `com.fuck.compressor`，显示名「Fuck压缩」，版本 0.4.0 (build 4)，仅 iPhone 竖屏，min iOS 15.0。
@@ -101,7 +101,7 @@ bash /d/claude/fuck/scripts/build-ios.sh
 `EXTRA_STATIC_LIBS=link/libfuck_core_ios_mac.a VERSION=0.4.0 APP_DISPLAY="Fuck压缩" bash D:/claude/ios-ipa/tools/build_ipa.sh D:/claude/fuck-ios FuckCompressor com.fuck.compressor 15.0` →
 复制为 `dist/FuckCompressor-0.4.0-arm64.ipa`。`build_ipa.sh` 每次 `rm -rf build/`，所以改写后的静态库放 `link/` 不放 `build/`。
 
-当前产物（build 4）：`FuckCompressor.ipa` 554,148 B，`sha256 b190cdfabb010752375a8bf9374a229263e3de2ce225435fbb4010aacf9f6e36`
+当前产物（build 4）：`FuckCompressor.ipa` 554,197 B，`sha256 2ac97bb23d7c80a9e735f1cbf099a0105ea9840ace7831470817c8f639ab001c`
 （exe 1,156,704 B；最终以你本地 `dist/` 里 verify 输出为准）。
 
 ## 实装问题记录
@@ -132,7 +132,7 @@ build 2 把「添加文件 / 添加文件夹」改成了导入模式 `asCopy:YES
 - 新增 `src/FKCrash.h/.m`（`main()` 最开头 `FKCrashInstallHandlers()`）：`NSSetUncaughtExceptionHandler` 写 `name/reason/callStackSymbols`；`SIGABRT/SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP` 处理函数用 `backtrace` + `backtrace_symbols_fd` 写信号号与栈帧再恢复默认动作重抛（系统崩溃报告照常生成）。写到 `<Documents>/fk_last_crash.txt`；下次启动 `viewDidAppear` 若发现该文件，弹窗「上次运行崩溃了」显示内容并删除文件（`UIFileSharingEnabled` 下也可在「文件 → 我的 iPhone → Fuck压缩」里看到它）。
 - 如果再闪退：重开 App 把弹窗截图发来（或看上面那个 txt）；若连启动都崩（弹窗都出不来），还能用电脑的崩溃日志：`%APPDATA%\Apple Computer\Logs\CrashReporter\MobileDevice\<设备>` 或手机 设置 → 隐私与安全性 → 分析与改进 → 分析数据 → `FuckCompressor-*.ips`。
 
-如还有条目被禁用：先确认装的是 build 4（`⋮ → 关于` 会显示 `v0.4.0 (build 4)`，ipa 大小 554,148 B、sha256 b190cdfa…）。
+如还有条目被禁用：先确认装的是 build 4（`⋮ → 关于` 会显示 `v0.4.0 (build 4)`，ipa 大小 554,197 B、sha256 2ac97bb2…）。
 
 ### build 4（2026-12-20）：第 8 轮 QA（20 agent）修复
 
