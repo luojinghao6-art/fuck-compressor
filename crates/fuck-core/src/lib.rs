@@ -20,6 +20,20 @@ use std::time::Instant;
 
 pub use format::Strategy;
 
+static MAX_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Cap the worker threads used by parallel compression / decompression / extraction
+/// (0 = no cap). The iOS bridge sets a small value so peak memory (per-thread FCM tables and
+/// buffers) stays within what a phone allows before jetsam kills the app.
+pub fn set_max_threads(n: usize) {
+    MAX_THREADS.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn thread_cap() -> usize {
+    let c = MAX_THREADS.load(std::sync::atomic::Ordering::Relaxed);
+    if c == 0 { usize::MAX } else { c }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
     Fuck,
@@ -267,7 +281,7 @@ pub fn list(archive_path: &Path, password: Option<&str>) -> Result<(Format, Vec<
                 },
             })
             .collect(),
-        Format::Tar => tar::tar_list(archive_path)?
+        Format::Tar => tar::tar_index_file(archive_path)?
             .into_iter()
             .map(|t| ListItem {
                 path: t.name,
@@ -318,8 +332,7 @@ pub fn extract_cb(
             None => return Ok(None),
         },
         Format::Zip => {
-            let data = fs::read(archive_path).map_err(|e| format!("cannot read {}: {}", archive_path.display(), e))?;
-            let items = zip::parse_zip_central(&data)?;
+            let items = zip::zip_list_from_file(archive_path)?;
             let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
             let rels = archive::validate_extract_paths(&names)?;
             let total: u64 = items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
@@ -336,7 +349,7 @@ pub fn extract_cb(
                     fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
                     continue;
                 }
-                let bytes = zip::zip_entry_from(&data, &items, &it.name)?;
+                let bytes = zip::zip_entry_from_file(archive_path, &items, &it.name)?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
                 }
@@ -348,13 +361,10 @@ pub fn extract_cb(
             cb(total, total);
             files
         }
-        Format::Tar => {
-            let data = fs::read(archive_path).map_err(|e| format!("cannot read {}: {}", archive_path.display(), e))?;
-            match tar_extract_cb(&data, outdir, cb, cancel)? {
-                Some(n) => n,
-                None => return Ok(None),
-            }
-        }
+        Format::Tar => match tar_extract_file(archive_path, outdir, cb, cancel)? {
+            Some(n) => n,
+            None => return Ok(None),
+        },
         Format::TarGz => {
             let raw = fs::read(archive_path).map_err(|e| format!("cannot read {}: {}", archive_path.display(), e))?;
             let data = gzip::gzip_decompress(&raw)?;
@@ -410,6 +420,51 @@ fn tar_extract_cb(
     Ok(Some(files))
 }
 
+/// File-based tar extraction (reads headers once, then each entry's range on demand).
+fn tar_extract_file(
+    path: &Path,
+    outdir: &Path,
+    cb: &mut (dyn FnMut(u64, u64) + Send),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<usize>, String> {
+    use std::sync::atomic::Ordering;
+    let all = tar::tar_index_file(path)?;
+    let items: Vec<&tar::TarIndex> = all
+        .iter()
+        .filter(|it| {
+            let trimmed = it.name.trim_start_matches("./");
+            !(trimmed.is_empty() || trimmed == "." || it.name == "." || it.name == "./")
+        })
+        .collect();
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    let rels = archive::validate_extract_paths(&names)?;
+    let total: u64 = items.iter().filter(|i| !i.is_dir).map(|i| i.stored_len as u64).sum();
+    fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
+    cb(0, total);
+    let mut done = 0u64;
+    let mut files = 0usize;
+    for (it, rel) in items.iter().zip(rels.iter()) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let dest = outdir.join(rel);
+        if it.is_dir {
+            fs::create_dir_all(&dest).map_err(|e| format!("cannot create {}: {}", dest.display(), e))?;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+        }
+        let bytes = tar::tar_read_index_file(path, &all, &it.name)?;
+        fs::write(&dest, &bytes).map_err(|e| format!("cannot write {}: {}", dest.display(), e))?;
+        files += 1;
+        done = done.saturating_add(bytes.len() as u64);
+        cb(done.min(total), total);
+    }
+    cb(total, total);
+    Ok(Some(files))
+}
+
 /// Read one entry's original bytes from any supported archive (for preview etc.).
 pub fn read_entry(archive_path: &Path, entry_path: &str, password: Option<&str>) -> Result<Vec<u8>, String> {
     let head = read_head(archive_path, 512)?;
@@ -420,7 +475,10 @@ pub fn read_entry(archive_path: &Path, entry_path: &str, password: Option<&str>)
     match fmt {
         Format::Fuck => format::read_entry_fuck(archive_path, entry_path, password),
         Format::Zip => zip::zip_read_entry(archive_path, entry_path),
-        Format::Tar => tar::tar_read_entry(archive_path, entry_path),
+        Format::Tar => {
+            let items = tar::tar_index_file(archive_path)?;
+            tar::tar_read_index_file(archive_path, &items, entry_path)
+        }
         Format::TarGz => {
             let data = fs::read(archive_path).map_err(|e| format!("cannot read {}: {}", archive_path.display(), e))?;
             let tb = gzip::gzip_decompress(&data)?;
@@ -459,8 +517,12 @@ pub fn read_entry_fast(
 
 enum ReaderInner {
     Fuck(FuckLazy),
-    Zip { data: Vec<u8>, items: Vec<zip::ZipItem> },
-    Tar { data: Vec<u8> },
+    /// zip/tar are read on demand from disk: only the index (central directory / tar headers)
+    /// is kept in memory, never the whole archive.
+    Zip { path: PathBuf, items: Vec<zip::ZipItem> },
+    Tar { path: PathBuf, items: Vec<tar::TarIndex> },
+    /// tar.gz must stay decompressed in memory (gzip is not seekable).
+    TarGz { data: Vec<u8>, items: Vec<tar::TarIndex> },
 }
 
 /// Incremental decoder for the two context-mixing codecs (full FCM / FCM-Lite).
@@ -511,9 +573,41 @@ struct FuckLazy {
     decoded: Vec<Option<Vec<u8>>>,
     /// The FCM/FCM-Lite segment currently being decoded incrementally (one at a time).
     active: Option<(usize, ActiveFcm)>,
+    /// Total bytes held in `decoded` (bounded by `DECODED_CACHE_MAX`).
+    decoded_bytes: usize,
 }
 
+/// Upper bound for cached decoded segments in one open `.fuck` session. When exceeded the other
+/// cached segments are dropped (they can be decoded again on demand) so memory does not grow
+/// without bound while browsing a large archive on a phone.
+const DECODED_CACHE_MAX: usize = 48 << 20;
+
 impl FuckLazy {
+    fn cache_put(&mut self, si: usize, d: Vec<u8>) {
+        if let Some(old) = self.decoded[si].take() {
+            self.decoded_bytes = self.decoded_bytes.saturating_sub(old.len());
+        }
+        self.decoded_bytes = self.decoded_bytes.saturating_add(d.len());
+        self.decoded[si] = Some(d);
+        if self.decoded_bytes > DECODED_CACHE_MAX {
+            for i in 0..self.decoded.len() {
+                if i != si {
+                    if let Some(old) = self.decoded[i].take() {
+                        self.decoded_bytes = self.decoded_bytes.saturating_sub(old.len());
+                    }
+                }
+            }
+        }
+    }
+
+    fn drop_caches(&mut self) {
+        for d in self.decoded.iter_mut() {
+            *d = None;
+        }
+        self.decoded_bytes = 0;
+        self.active = None;
+    }
+
     fn seg_index_for(&self, pos: u64) -> Option<usize> {
         let idx = match self.seg_starts.binary_search(&pos) {
             Ok(i) => i,
@@ -526,6 +620,7 @@ impl FuckLazy {
         }
     }
 
+    #[allow(dead_code)]
     fn segment_slice(&mut self, si: usize, off: usize, len: usize) -> Result<Vec<u8>, String> {
         self.segment_slice_cb(si, off, len, &mut |_, _| true)?
             .ok_or_else(|| "fuck: decode cancelled".to_string())
@@ -564,7 +659,7 @@ impl FuckLazy {
                     return Err("fuck: segment raw length mismatch".into());
                 }
                 let out = d[off..off + len].to_vec();
-                self.decoded[si] = Some(d);
+                self.cache_put(si, d);
                 Ok(Some(out))
             }
             format::CODEC_FCM | format::CODEC_FCM_LITE => {
@@ -596,7 +691,7 @@ impl FuckLazy {
                 }
                 if finished {
                     if let Some((_, pf)) = self.active.take() {
-                        self.decoded[si] = Some(pf.into_data());
+                        self.cache_put(si, pf.into_data());
                     }
                 }
                 Ok(Some(out))
@@ -605,6 +700,7 @@ impl FuckLazy {
         }
     }
 
+    #[allow(dead_code)]
     fn read_range(&mut self, start: u64, size: u64) -> Result<Vec<u8>, String> {
         self.read_range_cb(start, size, &mut |_, _| true)?
             .ok_or_else(|| "fuck: decode cancelled".to_string())
@@ -747,6 +843,7 @@ impl FuckLazy {
         (sum, max_seg)
     }
 
+    #[allow(dead_code)]
     fn read_entry(&mut self, name: &str) -> Result<Vec<u8>, String> {
         self.read_entry_cb(name, &mut |_, _| true)?
             .ok_or_else(|| "fuck: decode cancelled".to_string())
@@ -893,21 +990,24 @@ impl ArchiveReader {
                     seg_starts,
                     decoded,
                     active: None,
+                    decoded_bytes: 0,
                 })
             }
             Format::Zip => {
-                let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-                let items = zip::parse_zip_central(&data)?;
-                ReaderInner::Zip { data, items }
+                let items = zip::zip_list_from_file(path)?;
+                ReaderInner::Zip { path: path.to_path_buf(), items }
             }
             Format::Tar => {
-                let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-                ReaderInner::Tar { data }
+                let items = tar::tar_index_file(path)?;
+                ReaderInner::Tar { path: path.to_path_buf(), items }
             }
             Format::TarGz => {
+                // gzip streams cannot be indexed without decompressing; gzip_decompress enforces
+                // the decompression budget (and a tighter cap on iOS) so a tiny bomb is refused.
                 let raw = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
                 let data = gzip::gzip_decompress(&raw)?;
-                ReaderInner::Tar { data }
+                let items = tar::parse_tar_index(&data)?;
+                ReaderInner::TarGz { data, items }
             }
         };
         Ok(ArchiveReader { inner })
@@ -959,13 +1059,31 @@ impl ArchiveReader {
     ) -> Result<Option<Vec<u8>>, String> {
         match &mut self.inner {
             ReaderInner::Fuck(lz) => lz.read_entry_cb(name, cb),
-            ReaderInner::Zip { data, items } => zip::zip_entry_from(data, items, name).map(Some),
-            ReaderInner::Tar { data } => tar::tar_read_entry_bytes(data, name).map(Some),
+            ReaderInner::Zip { path, items } => zip::zip_entry_from_file(path, items, name).map(Some),
+            ReaderInner::Tar { path, items } => tar::tar_read_index_file(path, items, name).map(Some),
+            ReaderInner::TarGz { data, items } => {
+                let it = items
+                    .iter()
+                    .find(|i| i.name == name)
+                    .ok_or_else(|| format!("tar: entry not found: {}", name))?;
+                if it.is_dir {
+                    return Err("entry is a directory".into());
+                }
+                Ok(Some(data[it.offset..it.offset + it.stored_len].to_vec()))
+            }
         }
     }
 
-    /// Preview read; see [`FuckLazy::preview_entry_cb`]. zip/tar entries are already in memory,
-    /// so the whole entry is read and then cut to `max_bytes`.
+    /// Drop cached decoded segments (called on iOS memory warnings).
+    pub fn drop_caches(&mut self) {
+        if let ReaderInner::Fuck(lz) = &mut self.inner {
+            lz.drop_caches();
+        }
+    }
+
+    /// Preview read; see [`FuckLazy::preview_entry_cb`]. zip/tar entries are read as a prefix
+    /// only (stored slice / streaming prefix inflate / range read) — the whole entry is never
+    /// materialised just to show its first bytes.
     pub fn preview_entry_cb(
         &mut self,
         name: &str,
@@ -974,18 +1092,32 @@ impl ArchiveReader {
     ) -> Result<Option<PreviewRead>, String> {
         match &mut self.inner {
             ReaderInner::Fuck(lz) => lz.preview_entry_cb(name, max_bytes, cb),
-            ReaderInner::Zip { data, items } => {
-                let full = zip::zip_entry_from(data, items, name)?;
-                Ok(Some(truncate_preview(full, max_bytes)))
+            ReaderInner::Zip { path, items } => {
+                let (bytes, complete, total_size) = zip::zip_preview_from_file(path, items, name, max_bytes)?;
+                Ok(Some(PreviewRead { bytes, complete, total_size }))
             }
-            ReaderInner::Tar { data } => {
-                let full = tar::tar_read_entry_bytes(data, name)?;
-                Ok(Some(truncate_preview(full, max_bytes)))
+            ReaderInner::Tar { path, items } => {
+                let (bytes, complete, total_size) = tar::tar_preview_index_file(path, items, name, max_bytes)?;
+                Ok(Some(PreviewRead { bytes, complete, total_size }))
+            }
+            ReaderInner::TarGz { data, items } => {
+                let it = items
+                    .iter()
+                    .find(|i| i.name == name)
+                    .ok_or_else(|| format!("tar: entry not found: {}", name))?;
+                if it.is_dir {
+                    return Err("entry is a directory".into());
+                }
+                let want = it.stored_len.min(max_bytes);
+                let bytes = data[it.offset..it.offset + want].to_vec();
+                let complete = it.stored_len <= max_bytes;
+                Ok(Some(PreviewRead { bytes, complete, total_size: it.size.max(it.stored_len as u64) }))
             }
         }
     }
 }
 
+#[allow(dead_code)]
 fn truncate_preview(mut full: Vec<u8>, max_bytes: usize) -> PreviewRead {
     let total_size = full.len() as u64;
     if full.len() > max_bytes {

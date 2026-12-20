@@ -646,6 +646,16 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn inflate_limited(data: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
+    inflate_core(data, max_out, false)
+}
+
+/// Like `inflate_limited`, but stops successfully as soon as `max_out` bytes have been
+/// produced (prefix preview of a deflated zip entry without inflating the whole entry).
+pub fn inflate_prefix(data: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
+    inflate_core(data, max_out, true)
+}
+
+fn inflate_core(data: &[u8], max_out: u64, prefix: bool) -> Result<Vec<u8>, String> {
     let mut br = BitReader::new(data);
     let mut out: Vec<u8> = Vec::new();
     loop {
@@ -667,7 +677,12 @@ pub fn inflate_limited(data: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
                     return Err("deflate: truncated stored data".into());
                 }
                 if out.len() as u64 + len as u64 > max_out {
-                    return Err("deflate: output limit exceeded".into());
+                    if !prefix {
+                        return Err("deflate: output limit exceeded".into());
+                    }
+                    let take = (max_out - out.len() as u64) as usize;
+                    out.extend_from_slice(&br.data[br.pos..br.pos + take]);
+                    return Ok(out);
                 }
                 out.extend_from_slice(&br.data[br.pos..br.pos + len]);
                 br.pos += len;
@@ -737,9 +752,15 @@ pub fn inflate_limited(data: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
             let sym = lit_h.decode(&mut br)?;
             if sym < 256 {
                 if out.len() as u64 + 1 > max_out {
-                    return Err("deflate: output limit exceeded".into());
+                    if !prefix {
+                        return Err("deflate: output limit exceeded".into());
+                    }
+                    return Ok(out);
                 }
                 out.push(sym as u8);
+                if prefix && out.len() as u64 >= max_out {
+                    return Ok(out);
+                }
             } else if sym == 256 {
                 break;
             } else if sym <= 285 {
@@ -755,11 +776,22 @@ pub fn inflate_limited(data: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
                     return Err("deflate: distance beyond output".into());
                 }
                 if out.len() as u64 + len as u64 > max_out {
-                    return Err("deflate: output limit exceeded".into());
+                    if !prefix {
+                        return Err("deflate: output limit exceeded".into());
+                    }
+                    let take = (max_out - out.len() as u64) as usize;
+                    for _ in 0..take {
+                        let b = out[out.len() - dist];
+                        out.push(b);
+                    }
+                    return Ok(out);
                 }
                 for _ in 0..len {
                     let b = out[out.len() - dist];
                     out.push(b);
+                }
+                if prefix && out.len() as u64 >= max_out {
+                    return Ok(out);
                 }
             } else {
                 return Err("deflate: bad literal/length symbol".into());

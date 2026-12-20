@@ -274,16 +274,17 @@ pub fn sanitize_path(p: &str) -> Result<PathBuf, String> {
 }
 
 /// Validate all archive paths before extraction (all-or-nothing, no partial writes).
-/// On Windows: also rejects case-insensitive collisions at any directory level. On POSIX the
-/// file system is case-sensitive, so `A.txt` + `a.txt` are both kept.
+/// On case-insensitive file systems (Windows, iOS/macOS APFS default) also rejects
+/// case-insensitive collisions at any directory level, so `A.txt` + `a.txt` cannot silently
+/// overwrite each other. Linux/Android (case-sensitive) keeps both.
+const CASE_INSENSITIVE_FS: bool = cfg!(any(windows, target_os = "ios", target_os = "macos"));
+
 pub fn validate_extract_paths(paths: &[&str]) -> Result<Vec<PathBuf>, String> {
-    #[cfg(windows)]
     let mut casing: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
         let rel = sanitize_path(p)?;
-        #[cfg(windows)]
-        {
+        if CASE_INSENSITIVE_FS {
             let comps: Vec<String> = rel
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().to_string())

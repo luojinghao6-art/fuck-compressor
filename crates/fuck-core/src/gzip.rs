@@ -55,6 +55,11 @@ pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let isize_ = u32::from_le_bytes(trailer[4..8].try_into().unwrap());
     let comp = &data[p..data.len() - 8];
     crate::format::check_decompress_budget(comp.len() as u64, isize_ as u64)?;
+    // gzip streams are not seekable, so a tar.gz is always decompressed whole: cap that on iOS.
+    let gz_abs: u64 = if cfg!(target_os = "ios") { 256 << 20 } else { 4 << 30 };
+    if isize_ as u64 > gz_abs {
+        return Err("gzip: decompressed size exceeds the limit".into());
+    }
     let out = inflate_limited(comp, isize_ as u64)?;
     if crc32(&out) != crc {
         return Err("gzip: crc mismatch".into());

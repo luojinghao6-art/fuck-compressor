@@ -1,11 +1,12 @@
 //! ZIP container (read/write) using self-developed Store/Deflate codecs. No zip64, no zip encryption in v1.
 
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::archive::{validate_extract_paths, Entry};
 use crate::crc::crc32;
-use crate::deflate::{deflate_compress, inflate_limited};
+use crate::deflate::{deflate_compress, inflate_limited, inflate_prefix};
 use crate::format::check_decompress_budget;
 
 fn dos_datetime(unix: u64) -> (u16, u16) {
@@ -285,66 +286,79 @@ fn unicode_path_extra(extra: &[u8], raw_name: &[u8]) -> Option<String> {
     None
 }
 
-pub fn parse_zip_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
-    if data.len() < 22 {
+struct ZipEocd {
+    total: usize,
+    cd_size: usize,
+    cd_off: u64,
+}
+
+/// Locate the end-of-central-directory record in `tail` (the last <= 65557 bytes of a file whose
+/// absolute start offset is `tail_base`). `file_len` is the full file size.
+fn find_eocd_in(tail: &[u8], tail_base: u64, file_len: u64) -> Result<ZipEocd, String> {
+    if tail.len() < 22 {
         return Err("zip: file too small".into());
     }
-    // find EOCD
-    let min_pos = data.len().saturating_sub(22 + 65535);
-    let mut eocd = None;
-    let mut i = data.len() - 22;
+    let mut pos = None;
+    let mut i = tail.len() - 22;
     loop {
-        if rd_u32(data, i)? == 0x06054b50 {
-            eocd = Some(i);
+        if rd_u32(tail, i)? == 0x06054b50 {
+            pos = Some(i);
             break;
         }
-        if i == min_pos {
+        if i == 0 {
             break;
         }
         i -= 1;
     }
-    let e = eocd.ok_or_else(|| "zip: end of central directory not found".to_string())?;
-    let disk_no = rd_u16(data, e + 4)?;
-    let cd_disk = rd_u16(data, e + 6)?;
-    let total = rd_u16(data, e + 10)? as usize;
-    let cd_size = rd_u32(data, e + 12)? as usize;
-    let cd_off = rd_u32(data, e + 16)? as usize;
+    let e = pos.ok_or_else(|| "zip: end of central directory not found".to_string())?;
+    let disk_no = rd_u16(tail, e + 4)?;
+    let cd_disk = rd_u16(tail, e + 6)?;
+    let total = rd_u16(tail, e + 10)? as usize;
+    let cd_size = rd_u32(tail, e + 12)? as usize;
+    let cd_off = rd_u32(tail, e + 16)? as u64;
     if disk_no != 0 || cd_disk != 0 {
         return Err("zip: multi-disk archives not supported".into());
     }
     if total == 0xFFFF || cd_off == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
         return Err("zip: zip64 archives not supported in v1".into());
     }
-    if cd_off.checked_add(cd_size).map(|x| x > data.len()).unwrap_or(true) {
+    // the central directory must lie inside the file and before the EOCD record
+    let eocd_abs = tail_base + e as u64;
+    if cd_off.checked_add(cd_size as u64).map(|x| x > eocd_abs.min(file_len)).unwrap_or(true) {
         return Err("zip: central directory out of range".into());
     }
+    Ok(ZipEocd { total, cd_size, cd_off })
+}
+
+/// Parse the central directory bytes (starting at cd_off) into items.
+fn parse_zip_cd(cd: &[u8], total: usize) -> Result<Vec<ZipItem>, String> {
     let mut items = Vec::with_capacity(total.min(4096));
-    let mut p = cd_off;
+    let mut p = 0usize;
     for _ in 0..total {
-        if p + 46 > data.len() || rd_u32(data, p)? != 0x02014b50 {
+        if p + 46 > cd.len() || rd_u32(cd, p)? != 0x02014b50 {
             return Err("zip: bad central directory signature".into());
         }
-        let flags = rd_u16(data, p + 8)?;
-        let method = rd_u16(data, p + 10)?;
-        let dos_time = rd_u16(data, p + 12)?;
-        let dos_date = rd_u16(data, p + 14)?;
+        let flags = rd_u16(cd, p + 8)?;
+        let method = rd_u16(cd, p + 10)?;
+        let dos_time = rd_u16(cd, p + 12)?;
+        let dos_date = rd_u16(cd, p + 14)?;
         let mtime = dos_to_unix(dos_date, dos_time);
-        let crc = rd_u32(data, p + 16)?;
-        let comp_size = rd_u32(data, p + 20)? as u64;
-        let size = rd_u32(data, p + 24)? as u64;
-        let name_len = rd_u16(data, p + 28)? as usize;
-        let extra_len = rd_u16(data, p + 30)? as usize;
-        let comment_len = rd_u16(data, p + 32)? as usize;
-        let local_offset = rd_u32(data, p + 42)? as u64;
+        let crc = rd_u32(cd, p + 16)?;
+        let comp_size = rd_u32(cd, p + 20)? as u64;
+        let size = rd_u32(cd, p + 24)? as u64;
+        let name_len = rd_u16(cd, p + 28)? as usize;
+        let extra_len = rd_u16(cd, p + 30)? as usize;
+        let comment_len = rd_u16(cd, p + 32)? as usize;
+        let local_offset = rd_u32(cd, p + 42)? as u64;
         let name_start = p + 46;
         let name_end = name_start + name_len;
         let extra_end = name_end + extra_len;
-        if extra_end > data.len() {
+        if extra_end > cd.len() {
             return Err("zip: truncated name".into());
         }
-        let name_bytes = &data[name_start..name_end];
+        let name_bytes = &cd[name_start..name_end];
         let mut name = String::from_utf8_lossy(name_bytes).to_string();
-        if let Some(u) = unicode_path_extra(&data[name_end..extra_end], name_bytes) {
+        if let Some(u) = unicode_path_extra(&cd[name_end..extra_end], name_bytes) {
             name = u;
         }
         if comp_size == 0xFFFF_FFFF || size == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
@@ -364,90 +378,188 @@ pub fn parse_zip_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
         });
         p = extra_end + comment_len;
     }
-    if p != cd_off + cd_size {
+    if p != cd.len() {
         return Err("zip: central directory size mismatch with entry count".into());
     }
     Ok(items)
 }
 
-pub fn zip_list(path: &Path) -> Result<Vec<ZipItem>, String> {
-    let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    parse_zip_central(&data)
+pub fn parse_zip_central(data: &[u8]) -> Result<Vec<ZipItem>, String> {
+    let e = find_eocd_in(data, 0, data.len() as u64)?;
+    let start = e.cd_off as usize;
+    let end = start + e.cd_size;
+    parse_zip_cd(&data[start..end], e.total)
 }
 
-struct ZipData {
-    items: Vec<ZipItem>,
-    data: Vec<u8>,
-}
-
-fn zip_open(path: &Path) -> Result<ZipData, String> {
-    let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    let items = parse_zip_central(&data)?;
-    Ok(ZipData { items, data })
-}
-
-impl ZipData {
-    fn entry_bytes(&self, it: &ZipItem) -> Result<Vec<u8>, String> {
-        entry_bytes_in(&self.data, it)
+/// Read only the EOCD + central directory from a zip file (never the whole file).
+pub fn zip_list_from_file(path: &Path) -> Result<Vec<ZipItem>, String> {
+    let mut f = fs::File::open(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let file_len = f.metadata().map_err(|e| format!("cannot read {}: {}", path.display(), e))?.len();
+    if file_len < 22 {
+        return Err("zip: file too small".into());
     }
+    let tail_len = file_len.min(22 + 65535) as usize;
+    let tail_base = file_len - tail_len as u64;
+    let mut tail = vec![0u8; tail_len];
+    f.seek(SeekFrom::Start(tail_base)).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    f.read_exact(&mut tail).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let e = find_eocd_in(&tail, tail_base, file_len)?;
+    let mut cd = vec![0u8; e.cd_size];
+    f.seek(SeekFrom::Start(e.cd_off)).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    f.read_exact(&mut cd).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    parse_zip_cd(&cd, e.total)
 }
 
-fn entry_bytes_in(data: &[u8], it: &ZipItem) -> Result<Vec<u8>, String> {
-        if it.flags & 1 != 0 {
-            return Err(format!(
-                "zip: entry {} is encrypted (unsupported in v1)",
-                it.name
-            ));
+pub fn zip_list(path: &Path) -> Result<Vec<ZipItem>, String> {
+    zip_list_from_file(path)
+}
+
+/// Validate the local header at `it.local_offset` and return the compressed data range
+/// `(start, end)` inside the file.
+fn local_data_range(f: &mut fs::File, it: &ZipItem) -> Result<(u64, u64), String> {
+    let mut h = [0u8; 30];
+    f.seek(SeekFrom::Start(it.local_offset)).map_err(|e| format!("zip: cannot read local header for {}: {}", it.name, e))?;
+    f.read_exact(&mut h).map_err(|_| format!("zip: bad local header for {}", it.name))?;
+    if u32::from_le_bytes([h[0], h[1], h[2], h[3]]) != 0x04034b50 {
+        return Err(format!("zip: bad local header for {}", it.name));
+    }
+    let nlen = u16::from_le_bytes([h[26], h[27]]) as u64;
+    let elen = u16::from_le_bytes([h[28], h[29]]) as u64;
+    let mut name = vec![0u8; nlen as usize];
+    f.read_exact(&mut name).map_err(|_| format!("zip: truncated local header name for {}", it.name))?;
+    if name != it.raw_name {
+        return Err(format!("zip: local header name does not match central directory for {}", it.name));
+    }
+    let start = it
+        .local_offset
+        .checked_add(30)
+        .and_then(|x| x.checked_add(nlen))
+        .and_then(|x| x.checked_add(elen))
+        .ok_or_else(|| "zip: entry range overflow".to_string())?;
+    let end = start
+        .checked_add(it.comp_size)
+        .ok_or_else(|| "zip: entry range overflow".to_string())?;
+    Ok((start, end))
+}
+
+fn decode_entry(it: &ZipItem, raw: &[u8]) -> Result<Vec<u8>, String> {
+    if it.flags & 1 != 0 {
+        return Err(format!("zip: entry {} is encrypted (unsupported in v1)", it.name));
+    }
+    let out = match it.method {
+        0 => {
+            if raw.len() as u64 != it.size {
+                return Err(format!("zip: stored size mismatch for {}", it.name));
+            }
+            raw.to_vec()
         }
-        let off = it.local_offset as usize;
-        if off + 30 > data.len() || rd_u32(&data, off)? != 0x04034b50 {
-            return Err(format!("zip: bad local header for {}", it.name));
+        8 => {
+            check_decompress_budget(raw.len() as u64, it.size)?;
+            inflate_limited(raw, it.size)?
         }
-        let nlen = rd_u16(&data, off + 26)? as usize;
-        let elen = rd_u16(&data, off + 28)? as usize;
-        let lname_end = off + 30 + nlen;
-        if lname_end > data.len() {
-            return Err(format!("zip: truncated local header name for {}", it.name));
+        m => {
+            return Err(format!("zip: unsupported compression method {} for {}", m, it.name));
         }
-        if &data[off + 30..lname_end] != it.raw_name.as_slice() {
-            return Err(format!(
-                "zip: local header name does not match central directory for {}",
-                it.name
-            ));
-        }
-        let start = lname_end + elen;
-        let end = start
-            .checked_add(it.comp_size as usize)
-            .ok_or_else(|| "zip: entry range overflow".to_string())?;
-        if end > data.len() {
-            return Err(format!("zip: entry {} truncated", it.name));
-        }
-        let raw = &data[start..end];
-        let out = match it.method {
-            0 => {
-                if raw.len() as u64 != it.size {
-                    return Err(format!("zip: stored size mismatch for {}", it.name));
+    };
+    if out.len() as u64 != it.size {
+        return Err(format!("zip: size mismatch for {}", it.name));
+    }
+    if crc32(&out) != it.crc {
+        return Err(format!("zip: crc mismatch for {}", it.name));
+    }
+    Ok(out)
+}
+
+/// Read one entry from a zip file on disk: reads only the local header + that entry's data.
+pub fn zip_entry_from_file(path: &Path, items: &[ZipItem], name: &str) -> Result<Vec<u8>, String> {
+    let it = items
+        .iter()
+        .find(|i| i.name == name)
+        .ok_or_else(|| format!("zip: entry not found: {}", name))?;
+    if it.is_dir {
+        return Err("entry is a directory".into());
+    }
+    if it.flags & 1 != 0 {
+        return Err(format!("zip: entry {} is encrypted (unsupported in v1)", it.name));
+    }
+    let mut f = fs::File::open(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let file_len = f.metadata().map_err(|e| format!("cannot read {}: {}", path.display(), e))?.len();
+    let (start, end) = local_data_range(&mut f, it)?;
+    if end > file_len {
+        return Err(format!("zip: entry {} truncated", it.name));
+    }
+    let mut raw = vec![0u8; (end - start) as usize];
+    f.seek(SeekFrom::Start(start)).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    f.read_exact(&mut raw).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    decode_entry(it, &raw)
+}
+
+/// Preview up to `max_bytes` of an entry directly from the file: for stored entries a prefix
+/// slice, for deflate entries a streaming prefix inflate (the whole entry is never materialised
+/// just to show its first few KiB). Returns `(bytes, complete, total_size)`.
+pub fn zip_preview_from_file(
+    path: &Path,
+    items: &[ZipItem],
+    name: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool, u64), String> {
+    let it = items
+        .iter()
+        .find(|i| i.name == name)
+        .ok_or_else(|| format!("zip: entry not found: {}", name))?;
+    if it.is_dir {
+        return Err("entry is a directory".into());
+    }
+    if it.flags & 1 != 0 {
+        return Err(format!("zip: entry {} is encrypted (unsupported in v1)", it.name));
+    }
+    let mut f = fs::File::open(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let file_len = f.metadata().map_err(|e| format!("cannot read {}: {}", path.display(), e))?.len();
+    let (start, end) = local_data_range(&mut f, it)?;
+    if end > file_len {
+        return Err(format!("zip: entry {} truncated", it.name));
+    }
+    let comp_len = (end - start) as usize;
+    let whole = it.size <= max_bytes as u64;
+    match it.method {
+        0 => {
+            if comp_len as u64 != it.size {
+                return Err(format!("zip: stored size mismatch for {}", it.name));
+            }
+            let want = if whole { comp_len } else { max_bytes.min(comp_len) };
+            let mut raw = vec![0u8; want];
+            f.seek(SeekFrom::Start(start)).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+            f.read_exact(&mut raw).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+            if whole {
+                if crc32(&raw) != it.crc {
+                    return Err(format!("zip: crc mismatch for {}", it.name));
                 }
-                raw.to_vec()
+                Ok((raw, true, it.size))
+            } else {
+                Ok((raw, false, it.size))
             }
-            8 => {
-                check_decompress_budget(raw.len() as u64, it.size)?;
-                inflate_limited(raw, it.size)?
-            }
-            m => {
-                return Err(format!(
-                    "zip: unsupported compression method {} for {}",
-                    m, it.name
-                ))
-            }
-        };
-        if out.len() as u64 != it.size {
-            return Err(format!("zip: size mismatch for {}", it.name));
         }
-        if crc32(&out) != it.crc {
-            return Err(format!("zip: crc mismatch for {}", it.name));
+        8 => {
+            check_decompress_budget(comp_len as u64, it.size)?;
+            let mut raw = vec![0u8; comp_len];
+            f.seek(SeekFrom::Start(start)).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+            f.read_exact(&mut raw).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+            if whole {
+                let out = inflate_limited(&raw, it.size)?;
+                if out.len() as u64 != it.size {
+                    return Err(format!("zip: size mismatch for {}", it.name));
+                }
+                if crc32(&out) != it.crc {
+                    return Err(format!("zip: crc mismatch for {}", it.name));
+                }
+                Ok((out, true, it.size))
+            } else {
+                let out = inflate_prefix(&raw, max_bytes as u64)?;
+                Ok((out, false, it.size))
+            }
         }
-        Ok(out)
+        m => Err(format!("zip: unsupported compression method {} for {}", m, it.name)),
+    }
 }
 
 /// Read one entry from already-loaded zip bytes + central directory list.
@@ -459,26 +571,49 @@ pub fn zip_entry_from(data: &[u8], items: &[ZipItem], name: &str) -> Result<Vec<
     if it.is_dir {
         return Err("entry is a directory".into());
     }
-    entry_bytes_in(data, it)
+    if it.flags & 1 != 0 {
+        return Err(format!("zip: entry {} is encrypted (unsupported in v1)", it.name));
+    }
+    let off = it.local_offset as usize;
+    if off + 30 > data.len() || rd_u32(data, off)? != 0x04034b50 {
+        return Err(format!("zip: bad local header for {}", it.name));
+    }
+    let nlen = rd_u16(data, off + 26)? as usize;
+    let elen = rd_u16(data, off + 28)? as usize;
+    let lname_end = off + 30 + nlen;
+    if lname_end > data.len() {
+        return Err(format!("zip: truncated local header name for {}", it.name));
+    }
+    if &data[off + 30..lname_end] != it.raw_name.as_slice() {
+        return Err(format!("zip: local header name does not match central directory for {}", it.name));
+    }
+    let start = lname_end + elen;
+    let end = start
+        .checked_add(it.comp_size as usize)
+        .ok_or_else(|| "zip: entry range overflow".to_string())?;
+    if end > data.len() {
+        return Err(format!("zip: entry {} truncated", it.name));
+    }
+    decode_entry(it, &data[start..end])
 }
 
 pub fn zip_extract(path: &Path, outdir: &Path) -> Result<usize, String> {
-    let z = zip_open(path)?;
-    let names: Vec<&str> = z.items.iter().map(|i| i.name.as_str()).collect();
+    let items = zip_list_from_file(path)?;
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
     let rels = validate_extract_paths(&names)?;
     // pass 1: decode and verify every entry (crc/size/method) before touching the filesystem
-    let mut payloads: Vec<Option<Vec<u8>>> = Vec::with_capacity(z.items.len());
-    for it in &z.items {
+    let mut payloads: Vec<Option<Vec<u8>>> = Vec::with_capacity(items.len());
+    for it in &items {
         if it.is_dir {
             payloads.push(None);
         } else {
-            payloads.push(Some(z.entry_bytes(it)?));
+            payloads.push(Some(zip_entry_from_file(path, &items, &it.name)?));
         }
     }
     // pass 2: write
     fs::create_dir_all(outdir).map_err(|e| format!("cannot create {}: {}", outdir.display(), e))?;
     let mut files = 0usize;
-    for ((it, rel), payload) in z.items.iter().zip(rels.iter()).zip(payloads.into_iter()) {
+    for ((it, rel), payload) in items.iter().zip(rels.iter()).zip(payloads.into_iter()) {
         let dest = outdir.join(rel);
         if it.is_dir {
             fs::create_dir_all(&dest)
@@ -498,14 +633,6 @@ pub fn zip_extract(path: &Path, outdir: &Path) -> Result<usize, String> {
 
 /// Read a single entry's bytes from a zip archive (verified).
 pub fn zip_read_entry(path: &Path, entry_path: &str) -> Result<Vec<u8>, String> {
-    let z = zip_open(path)?;
-    let it = z
-        .items
-        .iter()
-        .find(|i| i.name == entry_path)
-        .ok_or_else(|| format!("zip: entry not found: {}", entry_path))?;
-    if it.is_dir {
-        return Err("entry is a directory".into());
-    }
-    z.entry_bytes(it)
+    let items = zip_list_from_file(path)?;
+    zip_entry_from_file(path, &items, entry_path)
 }

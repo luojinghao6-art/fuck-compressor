@@ -187,7 +187,21 @@ fn parse_pax(data: &[u8], path: &mut Option<String>, size: &mut Option<u64>) {
     }
 }
 
-fn parse_tar(data: &[u8]) -> Result<Vec<TarItem>, String> {
+/// Lightweight index entry: where the file data lives inside the tar stream, without copying it.
+#[derive(Debug, Clone)]
+pub struct TarIndex {
+    pub name: String,
+    pub is_dir: bool,
+    /// Size reported to the user (PAX size override when present).
+    pub size: u64,
+    /// Bytes actually stored in the tar stream for this entry.
+    pub stored_len: usize,
+    pub mtime: u64,
+    /// Byte offset of the entry data inside the tar stream.
+    pub offset: usize,
+}
+
+pub fn parse_tar_index(data: &[u8]) -> Result<Vec<TarIndex>, String> {
     let mut out = Vec::new();
     let mut p = 0usize;
     let mut pax_path: Option<String> = None;
@@ -258,12 +272,13 @@ fn parse_tar(data: &[u8]) -> Result<Vec<TarItem>, String> {
         let size = pax_size.take().unwrap_or(hdr_size);
         let is_dir = typeflag == b'5' || name.ends_with('/');
         if typeflag == b'0' || typeflag == 0 || is_dir {
-            out.push(TarItem {
+            out.push(TarIndex {
                 name,
                 is_dir,
                 size,
+                stored_len: if is_dir { 0 } else { data_len },
                 mtime,
-                data: if is_dir { Vec::new() } else { payload.to_vec() },
+                offset: if is_dir { 0 } else { p },
             });
         }
         p = padded;
@@ -272,6 +287,141 @@ fn parse_tar(data: &[u8]) -> Result<Vec<TarItem>, String> {
         }
     }
     Ok(out)
+}
+
+fn parse_tar(data: &[u8]) -> Result<Vec<TarItem>, String> {
+    Ok(parse_tar_index(data)?
+        .into_iter()
+        .map(|t| {
+            let data_vec = if t.is_dir {
+                Vec::new()
+            } else {
+                data[t.offset..t.offset + t.stored_len].to_vec()
+            };
+            TarItem { name: t.name, is_dir: t.is_dir, size: t.size, mtime: t.mtime, data: data_vec }
+        })
+        .collect())
+}
+
+/// Index a tar file on disk by reading only headers (data blocks are skipped with seek).
+pub fn tar_index_file(path: &std::path::Path) -> Result<Vec<TarIndex>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let file_len = f.metadata().map_err(|e| format!("cannot read {}: {}", path.display(), e))?.len();
+    let mut out = Vec::new();
+    let mut p = 0u64;
+    let mut pax_path: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
+    let mut gnu_name: Option<String> = None;
+    let read_at = |f: &mut std::fs::File, off: u64, len: usize| -> Result<Vec<u8>, String> {
+        let mut b = vec![0u8; len];
+        f.seek(SeekFrom::Start(off)).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        f.read_exact(&mut b).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        Ok(b)
+    };
+    while p < file_len {
+        let h = read_at(&mut f, p, 512).map_err(|_| format!("tar: truncated header ({} trailing bytes)", file_len - p))?;
+        if h.iter().all(|&b| b == 0) {
+            break;
+        }
+        let stored = parse_octal(&h[148..156])?;
+        let mut sum = 0u32;
+        for (i, &b) in h.iter().enumerate() {
+            sum += if (148..156).contains(&i) { b' ' as u32 } else { b as u32 };
+        }
+        if sum != stored as u32 {
+            return Err("tar: header checksum mismatch".into());
+        }
+        let typeflag = h[156];
+        let hdr_size = parse_octal(&h[124..136])?;
+        let mtime = parse_octal(&h[136..148]).unwrap_or(0);
+        p += 512;
+        let data_off = p;
+        if p.checked_add(hdr_size).map(|e| e > file_len).unwrap_or(true) {
+            return Err("tar: truncated entry data".into());
+        }
+        let padded = p + hdr_size + ((512 - (hdr_size % 512)) % 512);
+        match typeflag {
+            b'x' | b'g' | b'L' | b'K' => {
+                let payload = read_at(&mut f, data_off, hdr_size as usize)?;
+                match typeflag {
+                    b'x' => parse_pax(&payload, &mut pax_path, &mut pax_size),
+                    b'L' => gnu_name = Some(cstr(&payload)),
+                    _ => {}
+                }
+                p = padded;
+                continue;
+            }
+            _ => {}
+        }
+        let name0 = cstr(&h[0..100]);
+        let prefix = cstr(&h[345..500]);
+        let mut name = gnu_name.take().unwrap_or_else(|| {
+            if !prefix.is_empty() {
+                format!("{}/{}", prefix, name0)
+            } else {
+                name0
+            }
+        });
+        if let Some(pp) = pax_path.take() {
+            name = pp;
+        }
+        let size = pax_size.take().unwrap_or(hdr_size);
+        let is_dir = typeflag == b'5' || name.ends_with('/');
+        if typeflag == b'0' || typeflag == 0 || is_dir {
+            out.push(TarIndex {
+                name,
+                is_dir,
+                size,
+                stored_len: if is_dir { 0 } else { hdr_size as usize },
+                mtime,
+                offset: if is_dir { 0 } else { data_off as usize },
+            });
+        }
+        p = padded;
+    }
+    Ok(out)
+}
+
+/// Read one entry's bytes from a tar file using a precomputed index (reads only that range).
+pub fn tar_read_index_file(path: &std::path::Path, items: &[TarIndex], entry_path: &str) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let it = items
+        .iter()
+        .find(|i| i.name == entry_path)
+        .ok_or_else(|| format!("tar: entry not found: {}", entry_path))?;
+    if it.is_dir {
+        return Err("entry is a directory".into());
+    }
+    let mut f = std::fs::File::open(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let mut b = vec![0u8; it.stored_len];
+    f.seek(SeekFrom::Start(it.offset as u64)).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    f.read_exact(&mut b).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    Ok(b)
+}
+
+/// Prefix preview of a tar entry from disk. Returns `(bytes, complete, total_size)`.
+pub fn tar_preview_index_file(
+    path: &std::path::Path,
+    items: &[TarIndex],
+    entry_path: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool, u64), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let it = items
+        .iter()
+        .find(|i| i.name == entry_path)
+        .ok_or_else(|| format!("tar: entry not found: {}", entry_path))?;
+    if it.is_dir {
+        return Err("entry is a directory".into());
+    }
+    let want = it.stored_len.min(max_bytes);
+    let mut f = std::fs::File::open(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let mut b = vec![0u8; want];
+    f.seek(SeekFrom::Start(it.offset as u64)).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    f.read_exact(&mut b).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let complete = it.stored_len <= max_bytes;
+    Ok((b, complete, it.size.max(it.stored_len as u64)))
 }
 
 pub fn tar_list_bytes(data: &[u8]) -> Result<Vec<TarItem>, String> {
@@ -397,7 +547,7 @@ mod tests {
 
 /// Read a single entry's bytes from raw tar data.
 pub fn tar_read_entry_bytes(data: &[u8], entry_path: &str) -> Result<Vec<u8>, String> {
-    let items = parse_tar(data)?;
+    let items = parse_tar_index(data)?;
     let it = items
         .iter()
         .find(|i| i.name == entry_path)
@@ -405,7 +555,7 @@ pub fn tar_read_entry_bytes(data: &[u8], entry_path: &str) -> Result<Vec<u8>, St
     if it.is_dir {
         return Err("entry is a directory".into());
     }
-    Ok(it.data.clone())
+    Ok(data[it.offset..it.offset + it.stored_len].to_vec())
 }
 
 pub fn tar_read_entry(path: &std::path::Path, entry_path: &str) -> Result<Vec<u8>, String> {

@@ -37,7 +37,10 @@ const MAX_KDF_T: u32 = 16;
 const MAX_KDF_P: u32 = 8;
 const MIN_CHUNK: u64 = 4096;
 const MAX_CHUNK: u64 = 1 << 28;
-const MAX_RAW_ABS: u64 = 4 << 30; // 4 GiB absolute decompressed cap (whole archive / single file in memory)
+// 4 GiB absolute decompressed cap on desktop; phones (no swap, strict jetsam) get a tighter cap.
+const MAX_RAW_ABS: u64 = if cfg!(target_os = "ios") { 1 << 30 } else { 4 << 30 };
+const INDEX_RAW_ABS: u64 = if cfg!(target_os = "ios") { 64 << 20 } else { 512 << 20 };
+const FCM_RAW_ABS: u64 = if cfg!(target_os = "ios") { 256 << 20 } else { 1 << 30 };
 
 pub fn codec_name(c: u8) -> &'static str {
     match c {
@@ -66,7 +69,7 @@ pub fn check_decompress_budget(comp_len: u64, raw_len: u64) -> Result<(), String
 /// Tighter budget for the (normally tiny) encrypted/compressed index blob.
 pub fn check_index_budget(comp_len: u64, raw_len: u64) -> Result<(), String> {
     let budget = comp_len.saturating_mul(64).saturating_add(4 << 20);
-    if raw_len > budget || raw_len > (512 << 20) {
+    if raw_len > budget || raw_len > INDEX_RAW_ABS {
         return Err(format!(
             "index decompression budget exceeded: {} bytes requested from {} compressed bytes",
             raw_len, comp_len
@@ -448,7 +451,7 @@ fn check_segments_budget(table: &[(u8, u64, u64)], total_raw: u64) -> Result<(),
         .saturating_add(comp_lzc.saturating_mul(4096))
         .saturating_add(comp_fcm.saturating_mul(128))
         .saturating_add((64 << 20) + (4 << 20));
-    if total_raw > budget || total_raw > MAX_RAW_ABS || raw_fcm > (1 << 30) {
+    if total_raw > budget || total_raw > MAX_RAW_ABS || raw_fcm > FCM_RAW_ABS {
         return Err(format!(
             "decompression budget exceeded: {} bytes requested from {} compressed bytes (lzc={}, fcm={})",
             total_raw,
@@ -725,6 +728,7 @@ fn compress_segmented(
             .map(|n| n.get())
             .unwrap_or(1)
             .min(12)
+            .min(crate::thread_cap())
             .min(units.len())
     };
     cb(0, total_raw);
@@ -905,6 +909,7 @@ fn decompress_segmented(comp: &[u8], expected_raw: u64) -> Result<Vec<u8>, Strin
         .map(|n| n.get())
         .unwrap_or(1)
         .min(8)
+            .min(crate::thread_cap())
         .min(table.len().max(1));
     if nthreads <= 1 || table.len() <= 1 {
         let mut out: Vec<u8> = Vec::with_capacity(expected.min(256 << 20));
@@ -1257,6 +1262,7 @@ impl Parsed {
                 .map(|n| n.get())
                 .unwrap_or(1)
                 .min(8)
+            .min(crate::thread_cap())
                 .min(total_chunks.max(1));
             let decrypt_range = |out_slice: &mut [u8], first: usize, last: usize, first_byte: usize| -> Result<(), String> {
                 let mut pos = first_byte; // ciphertext offset (includes the 16-byte tag of each chunk)
@@ -1491,6 +1497,7 @@ pub fn read_entry_parallel(
         .map(|n| n.get())
         .unwrap_or(1)
         .min(8)
+            .min(crate::thread_cap())
         .min(need.len().max(1));
     cb(0, e.size);
     std::thread::scope(|scope| {
@@ -1851,6 +1858,7 @@ pub fn extract_fuck_cb(
         .map(|n| n.get())
         .unwrap_or(1)
         .min(8)
+            .min(crate::thread_cap())
         .min(segs.len().max(1));
     let parts: Vec<std::sync::Mutex<Option<Result<Vec<u8>, String>>>> =
         (0..segs.len()).map(|_| std::sync::Mutex::new(None)).collect();
